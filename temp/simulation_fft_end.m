@@ -13,8 +13,8 @@ tau_dead = 30e-9;       %死时间，固定参数
 %%单光子探测器响应%%
 f_beat = 80e6 +2*v/wavelength;
 n_per_cycle = 1e4*T_total/tau_dead;
-P1 = N_local_pers/n_per_cycle;
-P2 = N_signal_pers/n_per_cycle;
+P1 = 5e-5;
+P2 = 122.2893;
 N_bin = round(T_total / bin_width);
 N_d   = round(tau_dead / bin_width); % 死时间bin数目 s
 t_vec = (0:N_bin-1)*bin_width;
@@ -122,7 +122,45 @@ n_real_ch2 = poissrnd(n_mean);
 % ========== 通道1状态 ==========
 dead_cnt1 = 0;
 ap_list1 = [];          % 每行[触发bin, 距触发已过bin数]
-evt_cell1 = {};         % 单元数组缓存事件，避免循环频繁拼接
+evt_cellnd
+        if rand() < p_now
+            ap_trigger_flag2 = true;
+            break;
+        else
+            new_ap2 = [new_ap2; trig_bin, delta_bin];
+        end
+    end
+    ap_list2 = new_ap2;
+
+    native_hit2 = false;
+    if (dead_cnt2 <= 0) && (curr_ph2 >= 1)
+        photon_hits = rand(1,curr_ph2) < eta0;
+        native_hit2 = any(photon_hits);
+    end
+
+    if native_hit2
+        evt_cell2{evt_idx2} = t(i);
+        evt_idx2 = evt_idx2 + 1;
+        dead_cnt2 = dead_bin;
+        if rand() < P_ap
+            ap_list2 = [ap_list2; i, 0];
+        end
+    elseif ap_trigger_flag2
+        if dead_cnt2 <= 0
+            evt_cell2{evt_idx2} = t(i);
+            evt_idx2 = evt_idx2 + 1;
+        end
+    end
+    if dead_cnt2 > 0
+        dead_cnt2 = dead_cnt2 - 1;
+    end
+end
+
+% cell转为一维数值向量，最终输出时间戳序列
+evt1 = cell2mat(evt_cell1);
+evt2 = cell2mat(evt_cell2);
+end
+1 = {};         % 单元数组缓存事件，避免循环频繁拼接
 evt_idx1 = 1;
 
 % ========== 通道2状态 ==========
@@ -197,42 +235,4 @@ for i = 1:N_bin
         p_now = P_ap * exp(-delta_t / tau_ap);
         if p_now < P_ap_min
             continue;
-        end
-        if rand() < p_now
-            ap_trigger_flag2 = true;
-            break;
-        else
-            new_ap2 = [new_ap2; trig_bin, delta_bin];
-        end
-    end
-    ap_list2 = new_ap2;
-
-    native_hit2 = false;
-    if (dead_cnt2 <= 0) && (curr_ph2 >= 1)
-        photon_hits = rand(1,curr_ph2) < eta0;
-        native_hit2 = any(photon_hits);
-    end
-
-    if native_hit2
-        evt_cell2{evt_idx2} = t(i);
-        evt_idx2 = evt_idx2 + 1;
-        dead_cnt2 = dead_bin;
-        if rand() < P_ap
-            ap_list2 = [ap_list2; i, 0];
-        end
-    elseif ap_trigger_flag2
-        if dead_cnt2 <= 0
-            evt_cell2{evt_idx2} = t(i);
-            evt_idx2 = evt_idx2 + 1;
-        end
-    end
-    if dead_cnt2 > 0
-        dead_cnt2 = dead_cnt2 - 1;
-    end
-end
-
-% cell转为一维数值向量，最终输出时间戳序列
-evt1 = cell2mat(evt_cell1);
-evt2 = cell2mat(evt_cell2);
-end
-
+        e

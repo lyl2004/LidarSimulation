@@ -57,7 +57,7 @@ class ReceiverTests(unittest.TestCase):
     def test_mode_defaults_follow_sample_and_statistics_requirements(self):
         self.assertEqual(mode_defaults('matlab_compat_raw')['window_ns'], 5000.0)
         self.assertEqual(mode_defaults('matlab_compat_raw')['pulses'], 1)
-        self.assertEqual(mode_defaults('matlab_compat_corrected')['window_ns'], 1000.0)
+        self.assertEqual(mode_defaults('matlab_compat_corrected')['window_ns'], 5000.0)
         self.assertEqual(mode_defaults('matlab_compat_corrected')['pulses'], 200)
         with self.assertRaises(ValueError):
             simulate(source(), dict(mode='matlab_compat_corrected', pulses=1))
@@ -75,6 +75,28 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(raw['mode'], 'matlab_compat_raw')
         self.assertFalse(raw['diagnostics']['source_power_used'])
         self.assertIn('frozen MATLAB', raw['conventions']['input'])
+
+    def test_corrected_noise_floor_uses_scene_power(self):
+        settings = dict(mode='matlab_compat_corrected', pulses=32,
+                        window_ns=1000, max_lag_ns=100, seed=17)
+        dim = simulate(source(1e-11), settings)
+        bright = simulate(source(1e-9), settings)
+        self.assertTrue(dim['diagnostics']['source_power_used'])
+        self.assertTrue(bright['diagnostics']['source_power_used'])
+        self.assertNotEqual(dim['summary']['noise_power_per_bin'],
+                            bright['summary']['noise_power_per_bin'])
+
+    def test_doppler_random_offsets_and_gaussian_broadening_are_applied(self):
+        settings = dict(mode='matlab_compat_corrected', pulses=32,
+                        window_ns=1000, max_lag_ns=100, seed=17,
+                        doppler_random_std_m_s=1.0,
+                        doppler_broadening_std_m_s=2.0)
+        result = simulate(source(), settings)
+        self.assertGreater(result['diagnostics']['doppler_offset_std_hz'], 0)
+        power = np.asarray(result['spectrum']['power'])
+        peak = int(np.argmax(power))
+        half_max_bins = np.count_nonzero(power >= power[peak] * 0.5)
+        self.assertGreater(half_max_bins, 1)
 
     def test_corrected_gate_does_not_scale_with_dark_prf_tail(self):
         result = simulate(source(), dict(mode='matlab_compat_corrected', pulses=200,

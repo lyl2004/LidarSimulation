@@ -30,7 +30,7 @@ def matlab_round(value):
 
 def probability_fft(local, signal, *, dt_s, duration_s, dead_s, beat_hz,
                     noise_amp, rng, background=0.0, efficiency=1.0,
-                    visibility=1.0, corrected=False):
+                    visibility=1.0, corrected=False, broadening_std_hz=0.0):
     n = matlab_round(duration_s / dt_s)
     nd = matlab_round(dead_s / dt_s)
     t = np.arange(n) * dt_s
@@ -53,6 +53,15 @@ def probability_fft(local, signal, *, dt_s, duration_s, dead_s, beat_hz,
         amplitude = np.abs(np.fft.rfft(noisy))
         amplitude[1:-1] *= 2
         frequency = np.fft.rfftfreq(n, dt_s)
+        if broadening_std_hz > 0:
+            df = 1.0 / (n * dt_s)
+            sigma_bins = broadening_std_hz / df
+            half = min(n // 2, max(1, int(math.ceil(4 * sigma_bins))))
+            offsets = np.arange(-half, half + 1, dtype=float)
+            kernel = np.exp(-0.5 * (offsets / sigma_bins) ** 2)
+            kernel /= np.sum(kernel)
+            power = np.convolve(amplitude ** 2, kernel, mode='same')
+            amplitude = np.sqrt(np.maximum(power, 0.0))
     else:
         noisy = corr + noise_amp * rng.standard_normal(len(corr))
         length = len(noisy)
@@ -186,8 +195,12 @@ def simulate_compat(source, settings, mode, progress=None):
         for key in frozen.keys() - {'velocity_m_s', 'seed', 'noise_amp', 'min_snr_db'}:
             if p[key] != frozen[key]:
                 raise ValueError(f'原始样例参数 {key} 已冻结；请恢复本模式默认值或使用修正版')
-    for key in ('dt_ns', 'window_ns', 'prf_hz', 'afterpulse_tau_ns', 'max_lag_ns'):
+    for key in ('dt_ns', 'window_ns', 'prf_hz', 'afterpulse_tau_ns', 'max_lag_ns',
+                'event_gate_ns', 'event_dead_ns', 'doppler_random_std_m_s',
+                'doppler_broadening_std_m_s'):
         if p[key] <= 0:
+            if key.startswith('doppler_') and p[key] == 0:
+                continue
             raise ValueError(f'{key} 必须大于零')
     for key in ('lo_power_w', 'background_power_w', 'dead_ns', 'dark_hz',
                 'noise_amp', 'wavelength_nm', 'local_rate_hz', 'signal_rate_hz'):
@@ -214,7 +227,22 @@ def simulate_compat(source, settings, mode, progress=None):
     energy = H*C/wavelength
     n_per_cycle = 1e4 * duration / (p['dead_ns']*1e-9) if raw else None
     local = RAW['local_rate_hz']/n_per_cycle if raw else float(p['local_rate_hz']) * dt
-    signal = RAW['signal_rate_hz']/n_per_cycle if raw else float(p['signal_rate_hz']) * dt
+    if raw:
+        signal = RAW['signal_rate_hz']/n_per_cycle
+        source_power_used = False
+    else:
+        # The selected atmospheric scene is the signal source for the
+        # corrected receiver.  Convert its noiseless optical power to the
+        # per-bin photon mean so scene changes affect both signal and
+        # detector noise.  ``signal_rate_hz`` remains a UI-compatible
+        # fallback only when no source power is available.
+        source_power = float(source.get('signal_power_w', 0.0))
+        if source_power > 0:
+            signal = source_power / energy * dt
+            source_power_used = True
+        else:
+            signal = float(p['signal_rate_hz']) * dt
+            source_power_used = False
     background = 0 if raw else p['background_power_w']*dt/energy
     if not math.isfinite(signal) or signal < 0:
         raise ValueError('来源信号功率无效')
@@ -233,18 +261,18 @@ def simulate_compat(source, settings, mode, progress=None):
     if (p['search_max_mhz']-p['search_min_mhz'])*1e6 < 9/((2*n-1)*dt):
         raise ValueError('搜索带不足 9 个 FFT 格')
     event_dt = RAW['event_dt_s'] if raw else dt
-    event_gate = RAW['event_gate_s'] if raw else duration
+    event_gate = RAW['event_gate_s'] if raw else p['event_gate_ns'] * 1e-9
     period = RAW['event_period_s'] if raw else 1/p['prf_hz']
     bins = matlab_round(event_gate/event_dt)
     # The histogram is defined within the receive gate.  Only the frozen raw
     # MATLAB sample walks the entire 100 us period; corrected mode avoids
     # allocating/scanning the dark inter-pulse tail.
     count = matlab_round(period/event_dt) if raw else bins
-    if count * p['pulses'] > 25_000_000 or count < n:
+    if count * p['pulses'] > 25_000_000:
         raise ValueError('事件采样超过 2500 万 bin 或脉冲周期不足')
     if max(local, signal, background) > 1e4:
         raise ValueError('每 bin 光子均值过大；请检查功率单位或调整物理参数')
-    fft_rng, phase_rng, rng1, rng2 = [np.random.default_rng(s) for s in np.random.SeedSequence(p['seed']).spawn(4)]
+    fft_rng, phase_rng, rng1, rng2, doppler_rng = [np.random.default_rng(s) for s in np.random.SeedSequence(p['seed']).spawn(5)]
     efficiency = 1.0 if raw else p['efficiency']
     # The MATLAB noise knob is a relative fluctuation of the probability
     # sequence.  Corrected mode therefore scales it by the per-bin photon
@@ -257,11 +285,13 @@ def simulate_compat(source, settings, mode, progress=None):
         mean_probability = max(local + signal + background, np.finfo(float).tiny)
         effective_noise_amp = (p['noise_amp'] * mean_probability
                                / math.sqrt(p['pulses']))
+    broadening_hz = p['doppler_broadening_std_m_s'] * 2.0 / wavelength
     arrays = probability_fft(local, signal, dt_s=dt, duration_s=duration,
                              dead_s=p['dead_ns']*1e-9, beat_hz=beat,
                              noise_amp=effective_noise_amp, rng=fft_rng, background=background,
-                             efficiency=efficiency, visibility=p['visibility'], corrected=not raw)
-    event_parameters = dict(dt_s=event_dt, dead_s=RAW['event_dead_s'] if raw else p['dead_ns']*1e-9,
+                             efficiency=efficiency, visibility=p['visibility'], corrected=not raw,
+                             broadening_std_hz=broadening_hz)
+    event_parameters = dict(dt_s=event_dt, dead_s=RAW['event_dead_s'] if raw else p['event_dead_ns']*1e-9,
                             efficiency=RAW['event_efficiency'] if raw else p['efficiency'],
                             ap_probability=p['afterpulse_probability'], ap_tau_s=p['afterpulse_tau_ns']*1e-9,
                             ap_min=p['afterpulse_min'], raw=raw)
@@ -274,12 +304,17 @@ def simulate_compat(source, settings, mode, progress=None):
     histogram = np.zeros(len(edges)-1, dtype=np.int64)
     channels = [dict(), dict()]
     timestamps = [[], []]
+    doppler_offsets_hz = []
     for pulse in range(p['pulses']):
         phase = phase_rng.uniform(0, 2*np.pi)
+        offset_hz = 0.0 if raw else doppler_rng.normal(
+            0.0, p['doppler_random_std_m_s'] * 2.0 / wavelength)
+        doppler_offsets_hz.append(offset_hz)
+        pulse_beat = event_beat + offset_hz
         mean = np.full(count, RAW['event_dark_mean'] if raw else p['dark_hz']*event_dt)
         event_background = 0.2*signal if raw else background
         mean[:bins] = np.maximum(0, local+signal+event_background
-                                  + 2*p['visibility']*math.sqrt(local*signal)*np.cos(2*np.pi*event_beat*times+phase))
+                                  + 2*p['visibility']*math.sqrt(local*signal)*np.cos(2*np.pi*pulse_beat*times+phase))
         if not raw:
             # Dark counts are detector events, so do not attenuate them by QE.
             # Independent optical thinning and dark Poisson arrival preserve rates.
@@ -318,11 +353,14 @@ def simulate_compat(source, settings, mode, progress=None):
                 diagnostics=dict(channels=channels, elapsed_s=time.perf_counter()-start,
                                  photon_energy_j=energy, signal_mean_per_bin=signal,
                                  signal_photon_rate_hz=signal/dt, local_mean_per_bin=local,
-                                 source_power_used=False if not raw else False,
-                                 configured_signal_rate_hz=(RAW['signal_rate_hz'] if raw else p['signal_rate_hz']),
+                                 source_power_used=source_power_used,
+                                 configured_signal_rate_hz=(RAW['signal_rate_hz'] if raw else signal/dt),
                                  configured_local_rate_hz=(RAW['local_rate_hz'] if raw else p['local_rate_hz']),
                                  raw_parameters=RAW if raw else None,
                                  effective_noise_amp=effective_noise_amp,
+                                 doppler_random_std_m_s=p['doppler_random_std_m_s'],
+                                 doppler_broadening_std_m_s=p['doppler_broadening_std_m_s'],
+                                 doppler_offset_std_hz=float(np.std(doppler_offsets_hz)),
                                  n_per_cycle=n_per_cycle, effective_window_ns=duration*1e9,
                                  fft_length=2*n-1, frequency_resolution_hz=1/duration,
                                  fft_grid_hz=1/((2*n-1)*dt), velocity_resolution_m_s=wavelength/(2*duration)),
@@ -330,5 +368,6 @@ def simulate_compat(source, settings, mode, progress=None):
                                  snr='10log10((peak amplitude² - mean off-peak amplitude²)/mean off-peak amplitude²); Gaussian correlation-noise family-wise bound alpha=0.001; uncalibrated detector SNR',
                                  lag='all within-period t_ch1-t_ch2 pairs; [left,right), final right edge inclusive',
                                  model='independent probability FFT and two Poisson channels, each receives full configured mean (no 50/50 optical split)',
-                                 input='frozen MATLAB P=rate/(1e4*T/tau), NOT physical rate*dt; source metadata unused' if raw else 'configured photon rates multiplied by dt; wavelength and timing come from the receiver instrument settings; ideal rectangular single-range coherent field',
-                                 limitations='two chains do not share events; probability-chain significance does not establish real SPAD velocity accuracy'))
+                                 input='frozen MATLAB P=rate/(1e4*T/tau), NOT physical rate*dt; source metadata unused' if raw else 'scene signal power converted to photon rate per bin; local rate and timing come from receiver settings; ideal rectangular single-range coherent field',
+                                 limitations='two chains do not share events; probability-chain significance does not establish real SPAD velocity accuracy',
+                                 doppler='per-pulse Gaussian velocity offsets and optional Gaussian spectral broadening; defaults are 2 m/s and 4 m/s'))

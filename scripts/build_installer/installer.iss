@@ -1,5 +1,7 @@
 #define MyAppName      "大气激光雷达散射特性仿真"
-#define MyAppVersion   "1.1"
+#ifndef MyAppVersion
+#define MyAppVersion   "1.2.0"
+#endif
 #define MyAppExeName   "LidarSim.exe"
 
 [Setup]
@@ -35,12 +37,13 @@ WizardStyle=modern
 Source: "dist\LidarSim.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 ; ── Project source ─────────────────────────────────────────────────────────
-Source: "..\..\app\*";        DestDir: "{app}\app";  Flags: recursesubdirs ignoreversion; Excludes: "__pycache__\*;*.pyc"
-Source: "..\..\src\*";        DestDir: "{app}\src";  Flags: recursesubdirs ignoreversion; Excludes: "__pycache__\*;*.pyc"
+Source: "..\..\app\*";        DestDir: "{app}\app";  Flags: recursesubdirs ignoreversion; Excludes: "__pycache__\*,*.pyc"
+Source: "..\..\src\*";        DestDir: "{app}\src";  Flags: recursesubdirs ignoreversion; Excludes: "__pycache__\*,*.pyc"
 ; Only computation scripts are shipped — no documentation files.
 Source: "..\..\temp\lidar_1d\lidar_1d_simulation.py"; DestDir: "{app}\temp\lidar_1d"; Flags: ignoreversion
 Source: "..\..\temp\lidar_1d\make_final_figures.py";   DestDir: "{app}\temp\lidar_1d"; Flags: ignoreversion
 Source: "..\..\temp\lidar_1d\high_altitude_aerosol.py"; DestDir: "{app}\temp\lidar_1d"; Flags: ignoreversion
+Source: "..\..\temp\lidar_1d\data\Raindrop_Qback_Realistic.csv"; DestDir: "{app}\temp\lidar_1d\data"; Flags: ignoreversion
 Source: "..\..\temp\lidar_1d\julia\*"; DestDir: "{app}\temp\lidar_1d\julia"; Flags: recursesubdirs ignoreversion
 Source: "..\..\pixi.toml";    DestDir: "{app}";      Flags: ignoreversion
 Source: "..\..\pixi.lock";    DestDir: "{app}";      Flags: ignoreversion skipifsourcedoesntexist
@@ -51,17 +54,17 @@ Source: "dist\gui_packed.tar"; DestDir: "{app}\_packs"; Flags: ignoreversion
 Source: "dist\mie_packed.tar"; DestDir: "{app}\_packs"; Flags: ignoreversion
 
 ; ── Portable Julia runtime ──────────────────────────────────────────────────
-Source: "dist\julia\*"; DestDir: "{app}\julia"; Flags: recursesubdirs ignoreversion; Excludes: "share\julia\test\*;share\julia\base\test\*"
+Source: "dist\julia\*"; DestDir: "{app}\julia"; Flags: recursesubdirs ignoreversion; Excludes: "share\julia\test\*,share\julia\base\test\*"
 ; julia_depot: 包含运行时 native 库（FLINT/OpenBLAS32/Wigxjpf/OpenSpecFun）。
 ; compiled/ 由用户机 postinstall.ps1 现场生成，确保 .ji 缓存路径正确。
 Source: "dist\julia_depot\*"; DestDir: "{app}\julia_depot"; Flags: recursesubdirs ignoreversion; \
-  Excludes: "packages\*\test\*;packages\*\.github\*;compiled\*"
+  Excludes: "packages\*\test\*,packages\*\.github\*,compiled\*"
 
 ; ── Hidden cache store seeds (not user-visible) ─────────────────────────────
 Source: "dist\cache_store\*"; DestDir: "{app}\temp\lidar_1d\cache_store"; Flags: recursesubdirs ignoreversion skipifsourcedoesntexist
 
 ; ── Default result set (shipped snapshot for first display + cache seed) ────
-Source: "dist\default_result\*"; DestDir: "{app}\temp\lidar_1d\default_result"; Flags: recursesubdirs ignoreversion skipifsourcedoesntexist
+Source: "dist\default_result\*"; DestDir: "{app}\temp\lidar_1d\default_result"; Flags: recursesubdirs ignoreversion
 Source: "dist\outputs_high_altitude\*"; DestDir: "{app}\temp\lidar_1d\outputs_high_altitude"; Flags: recursesubdirs ignoreversion skipifsourcedoesntexist
 
 ; ── Local history snapshot (for reproducible demo/test states) ──────────────

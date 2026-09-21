@@ -36,8 +36,8 @@ class WindPanel:
             labels = {
                 'velocity_m_s': '设定径向速度 (m/s)',
                 'wavelength_nm': '波长 (nm)', 'dt_ns': 'bin 宽度 (ns)',
-                'window_ns': '总时长 (ns)', 'local_rate_hz': '本振光子率 (Hz)',
-                'signal_rate_hz': '信号光子率 (Hz)', 'dead_ns': '死时间 (ns)',
+                'window_ns': '总时长 (ns)', 'local_rate_hz': '本振光子率 (cps)',
+                'signal_rate_hz': '信号光子率 (cps)', 'dead_ns': '死时间 (ns)',
             }
             values = {**mode_defaults(RECEIVER_MODE), **self.state.get('settings', {})}
             for key in EDITABLE_INSTRUMENT_KEYS:
@@ -89,10 +89,10 @@ class WindPanel:
             self.summary = ui.label('尚无测风结果：选定来源、距离与参数后，点击左侧“计算测风”。').classes('text-sm text-gray-600')
             with ui.row().classes('w-full items-center gap-3 flex-wrap'):
                 ui.label('滚轮缩放 / 拖动底部滑块查看区间 / 单击图例切换曲线').classes('text-xs text-gray-400 italic')
-            self.spectrum = ui.echart(self._chart_options(
-                '相关函数 FFT 频谱', '频率 (MHz)', '单边谱功率', legend=True)).classes('w-full').style('height:420px')
             self.histogram = ui.echart(self._chart_options(
                 '双通道事件时间差直方图', 't₁ − t₂ (ns)', '事件对数')).classes('w-full').style('height:420px')
+            self.spectrum = ui.echart(self._chart_options(
+                '相关函数 FFT 频谱', '频率 (MHz)', '单边谱功率', legend=True)).classes('w-full').style('height:420px')
             with ui.expansion('数值摘要', icon='table_chart', value=True).classes('w-full'):
                 self.detail = ui.label('计算完成后显示结果摘要。').classes('text-xs text-gray-600 whitespace-pre-wrap')
             with ui.row().classes('gap-2 items-center'):

@@ -22,10 +22,10 @@
       .\build.ps1 -AppVersion "1.1"        # 指定版本号
 #>
 param(
-    [string]$AppVersion = "1.0",
+    [string]$AppVersion = "1.2.0",
     # 打包携带的历史记录列表（逗号分隔的 run_id:显示名 对，显示名可省略）
     # 格式示例: "run_20260613_230815:分层大气-532nm-30km"
-    [string]$PackagedHistoryEntries = "run_20260614_161526:分层大气-532nm-30km (用例4),run_20260615_000524:文献降雨率 (用例2)",
+    [string]$PackagedHistoryEntries = "",
     [switch]$Repack,
     [switch]$CleanBuild
 )
@@ -59,10 +59,19 @@ function Write-Step([string]$msg) {
     Write-Host "`n>>> $msg" -ForegroundColor Cyan
 }
 
-function Copy-Tree([string]$Source, [string]$Destination) {
-    if (Test-Path $Destination) {
-        Remove-Item -Path $Destination -Recurse -Force
+function Remove-DistItem([string]$Path) {
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $distPrefix = [IO.Path]::GetFullPath($distDir).TrimEnd('\') + '\'
+    if (-not $fullPath.StartsWith($distPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove path outside dist: $fullPath"
     }
+    if (Test-Path -LiteralPath $fullPath) {
+        Remove-Item -LiteralPath $fullPath -Recurse -Force
+    }
+}
+
+function Copy-Tree([string]$Source, [string]$Destination) {
+    Remove-DistItem $Destination
     New-Item -ItemType Directory -Force -Path (Split-Path $Destination -Parent) | Out-Null
     Copy-Item -Path $Source -Destination $Destination -Recurse -Force
 }
@@ -76,7 +85,7 @@ function Assert-Exists([string]$path, [string]$hint) {
 
 function Write-JsonFile([string]$Path, $Payload) {
     $json = $Payload | ConvertTo-Json -Depth 100
-    $json | Out-File -FilePath $Path -Encoding utf8
+    [IO.File]::WriteAllText($Path, $json, [Text.UTF8Encoding]::new($false))
 }
 
 # --------------------------------------------------------------------------
@@ -139,6 +148,11 @@ if (-not (Test-Path $condaPackMie)) {
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
+# Recreate data staging on every build, including when an optional source is absent.
+foreach ($name in @("default_result", "outputs_high_altitude", "cache_store", "run_history", "runtime_state")) {
+    Remove-DistItem (Join-Path $distDir $name)
+}
+
 if ($CleanBuild) {
     Write-Step "清理旧构建产物"
     $cleanTargets = @(
@@ -149,7 +163,7 @@ if ($CleanBuild) {
     )
     foreach ($target in $cleanTargets) {
         if (Test-Path $target) {
-            Remove-Item -Path $target -Force
+            Remove-DistItem $target
             Write-Host "  removed: $target"
         }
     }
@@ -178,7 +192,7 @@ Write-Step "打包 gui 环境（conda-pack）"
 $guiTar = Join-Path $distDir "gui_packed.tar"
 if ($Repack -and (Test-Path $guiTar)) {
     Write-Host "  -Repack 指定，删除旧包: $guiTar"
-    Remove-Item -Path $guiTar -Force
+    Remove-DistItem $guiTar
 }
 if (Test-Path $guiTar) {
     Write-Host "  已存在，跳过（使用 -Repack 强制重新打包）: $guiTar"
@@ -196,7 +210,7 @@ Write-Step "打包 mie 环境（conda-pack）"
 $mieTar = Join-Path $distDir "mie_packed.tar"
 if ($Repack -and (Test-Path $mieTar)) {
     Write-Host "  -Repack 指定，删除旧包: $mieTar"
-    Remove-Item -Path $mieTar -Force
+    Remove-DistItem $mieTar
 }
 if (Test-Path $mieTar) {
     Write-Host "  已存在，跳过（使用 -Repack 强制重新打包）: $mieTar"
@@ -248,7 +262,7 @@ if (Test-Path $juliaDepotDist) {
             Get-ChildItem -Path $juliaDepotDist -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
                 try { $_.Attributes = $_.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) } catch {}
             }
-            Remove-Item -Path $juliaDepotDist -Recurse -Force -ErrorAction Stop
+            Remove-DistItem $juliaDepotDist
         } catch {
             Write-Warning "无法完全删除旧 Julia depot（将复用目录继续更新）: $($_.Exception.Message)"
         }
@@ -293,7 +307,7 @@ $defaultResultDist = Join-Path $distDir "default_result"
 if (Test-Path $defaultResultSrc) {
     Write-Host "  发现默认结果集，复制到 dist/"
     if (Test-Path $defaultResultDist) {
-        Remove-Item -Path $defaultResultDist -Recurse -Force
+        Remove-DistItem $defaultResultDist
     }
     Copy-Item -Path $defaultResultSrc -Destination $defaultResultDist -Recurse -Force
     Write-Host "  默认结果集已复制"
@@ -310,7 +324,7 @@ $highAltSrc  = Join-Path $repoRoot "temp\lidar_1d\outputs_high_altitude"
 $highAltDist = Join-Path $distDir  "outputs_high_altitude"
 if (Test-Path (Join-Path $highAltSrc "cache\manifest.json")) {
     Write-Host "  发现高空缓存（含 locked 种子），复制 cache/ 到 dist/"
-    if (Test-Path $highAltDist) { Remove-Item -Path $highAltDist -Recurse -Force }
+    Remove-DistItem $highAltDist
     New-Item -ItemType Directory -Force -Path $highAltDist | Out-Null
     # 仅复制 cache/（含 manifest 与种子条目）；local/ 是运行期临时输出，无需打包
     Copy-Item -Path (Join-Path $highAltSrc "cache") -Destination (Join-Path $highAltDist "cache") -Recurse -Force
@@ -345,22 +359,13 @@ $historyDist = Join-Path $distDir "run_history"
 $runtimeStateSrc = Join-Path $repoRoot "temp\lidar_1d\runtime_state"
 $runtimeStateDist = Join-Path $distDir "runtime_state"
 
-# --------------------------------------------------------------------------
-# 3.7. Copy selected local history/runtime state (local reproducibility assets)
-# --------------------------------------------------------------------------
-Write-Step "复制指定本地历史记录与运行态（如果存在）"
-$historySrc = Join-Path $repoRoot "temp\lidar_1d\run_history"
-$historyDist = Join-Path $distDir "run_history"
-$runtimeStateSrc = Join-Path $repoRoot "temp\lidar_1d\runtime_state"
-$runtimeStateDist = Join-Path $distDir "runtime_state"
-
 if (-not [string]::IsNullOrWhiteSpace($PackagedHistoryEntries)) {
     Assert-Exists $historySrc "请先生成本地历史记录 temp/lidar_1d/run_history/"
     $manifestSrc = Join-Path $historySrc "manifest.json"
     Assert-Exists $manifestSrc "历史记录 manifest 缺失。"
     $manifestData = Get-Content $manifestSrc -Raw | ConvertFrom-Json
 
-    if (Test-Path $historyDist) { Remove-Item -Path $historyDist -Recurse -Force }
+    Remove-DistItem $historyDist
     New-Item -ItemType Directory -Force -Path $historyDist | Out-Null
 
     $packagedRuns = [System.Collections.Generic.List[object]]::new()
@@ -404,11 +409,16 @@ if (-not [string]::IsNullOrWhiteSpace($PackagedHistoryEntries)) {
     Write-JsonFile (Join-Path $historyDist "manifest.json") $packagedManifest
     Write-Host "  历史记录快照已生成：共 $($packagedRuns.Count) 条记录"
 } else {
-    Write-Host "  未指定打包历史 run，跳过历史记录复制"
+    New-Item -ItemType Directory -Force -Path $historyDist | Out-Null
+    Write-JsonFile (Join-Path $historyDist "manifest.json") ([ordered]@{
+        runs = @()
+        active_id = "default"
+    })
+    Write-Host "  仅携带默认结果，历史记录已初始化为空"
 }
 
 if (Test-Path $runtimeStateDist) {
-    Remove-Item -Path $runtimeStateDist -Recurse -Force
+    Remove-DistItem $runtimeStateDist
 }
 New-Item -ItemType Directory -Force -Path $runtimeStateDist | Out-Null
 Write-JsonFile (Join-Path $runtimeStateDist "active_view.json") ([ordered]@{

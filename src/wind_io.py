@@ -5,7 +5,7 @@ import json
 import math
 from pathlib import Path
 
-ALGORITHM_VERSION = 'wind-receiver-4'
+ALGORITHM_VERSION = 'wind-receiver-5'
 MODES = {
     'unified_event_mode': '同一事件源（理想单距离）',
     'matlab_compat_raw': 'MATLAB 原始样例（独立于场景功率）',
@@ -26,7 +26,9 @@ DEFAULTS = dict(reference_mhz=80.0, velocity_m_s=5.0, lo_power_w=1e-10,
                 max_lag_ns=500.0, seed=20260917, search_min_mhz=20.0,
                 search_max_mhz=160.0, min_snr_db=-6.0,
                 wavelength_nm=1550.0, local_rate_hz=1e5,
-                signal_rate_hz=1e5)
+                signal_rate_hz=1e5, doppler_random_std_m_s=2.0,
+                doppler_broadening_std_m_s=4.0, event_gate_ns=500.0,
+                event_dead_ns=50.0)
 
 COMPAT_DEFAULTS = dict(noise_amp=0.002, afterpulse_min=1e-6)
 
@@ -39,16 +41,16 @@ def mode_defaults(mode):
         values.update(COMPAT_DEFAULTS, reference_mhz=80.0, velocity_m_s=0.0,
                       efficiency=0.35, dead_ns=30.0,
                       afterpulse_probability=0.3, afterpulse_tau_ns=100.0,
-                      dark_hz=5.0, prf_hz=10000.0,
-                      search_min_mhz=10.0, search_max_mhz=210.0)
+                      dark_hz=5.0, prf_hz=10000.0, event_gate_ns=500.0,
+                      event_dead_ns=50.0, search_min_mhz=10.0,
+                      search_max_mhz=210.0)
     if mode == 'matlab_compat_raw':
         # Exact simulation_fft_end.m sample: T_total=5 us and one pulse.
         values.update(window_ns=5000.0, pulses=1)
     elif mode == 'matlab_compat_corrected':
-        # The receive gate spans the full MATLAB record.  Keep the
-        # time-difference histogram over that gate; a 500 ns lag cap would
-        # leave almost every sparse-photon pair outside the plotted range.
-        values.update(window_ns=5000.0, pulses=200, max_lag_ns=5000.0)
+        # Match simulation_fft_end.m: 5 us FFT record and a 500 ns SPAD
+        # receive gate used by its single_pulse() histogram.
+        values.update(window_ns=5000.0, pulses=200, max_lag_ns=500.0)
     return values
 
 
