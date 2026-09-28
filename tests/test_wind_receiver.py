@@ -12,9 +12,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from spad_detector import detect, positive_lag_histogram
-from wind_io import DEFAULTS, make_request, mode_defaults, read_source
+from wind_io import (DEFAULTS, MODES, ECHO_MIN_SNR_DB, echo_snr_precheck,
+                     make_request, mode_defaults, precheck_result, read_source)
 from wind_receiver import estimate_spectrum, simulate, validate
-from wind_matlab_receiver import matlab_histogram, probability_fft
+from wind_matlab_receiver import attenuate_receive, dynamic_local_rate, matlab_histogram, probability_fft
 
 
 def source(power=1e-10):
@@ -54,28 +55,168 @@ class DetectorTests(unittest.TestCase):
 
 
 class ReceiverTests(unittest.TestCase):
-    def test_mode_defaults_follow_sample_and_statistics_requirements(self):
-        self.assertEqual(mode_defaults('matlab_compat_raw')['window_ns'], 5000.0)
-        self.assertEqual(mode_defaults('matlab_compat_raw')['pulses'], 1)
+    def test_only_corrected_receiver_mode_is_available(self):
+        self.assertNotIn('matlab_compat_raw', MODES)
+        with self.assertRaises(ValueError):
+            simulate(source(), dict(mode='matlab_compat_raw', pulses=32))
+
+    def test_scene_power_and_sample_interval_reach_corrected_detector(self):
+        common = dict(mode='matlab_compat_corrected', pulses=32,
+                      window_ns=1000, max_lag_ns=100, seed=17,
+                      doppler_random_std_m_s=0, doppler_broadening_std_m_s=0)
+        dim = simulate(source(1e-12), dict(common, dt_ns=0.5))
+        bright = simulate(source(1e-11), dict(common, dt_ns=1.0))
+        self.assertNotEqual(dim['diagnostics']['signal_photon_rate_hz_actual'],
+                            bright['diagnostics']['signal_photon_rate_hz_actual'])
+        self.assertNotEqual(dim['diagnostics']['local_photon_rate_hz_actual'],
+                            bright['diagnostics']['local_photon_rate_hz_actual'])
+        self.assertEqual(dim['event_chain']['parameters']['dt_s'], 0.5e-9)
+        self.assertEqual(bright['event_chain']['parameters']['dt_s'], 1.0e-9)
+
+    def test_automatic_receive_attenuation_bypasses_safe_signal(self):
+        p = mode_defaults('matlab_compat_corrected')
+        signal = 1e6
+        background = 1e3
+        attenuated = attenuate_receive(signal, background, p)
+        self.assertEqual(attenuated[3]['status'], 'bypass')
+        self.assertEqual(attenuated[3]['transmission'], 1)
+        p['auto_attenuation'] = 1
+        strong = attenuate_receive(1e10, background, p)
+        self.assertEqual(strong[3]['status'], 'applied')
+        self.assertLess(strong[3]['transmission'], 1)
+        self.assertLessEqual(strong[2]['peak_load'], p['detector_load_limit'])
+
+    def test_attenuation_is_inactive_when_disabled(self):
+        p = mode_defaults('matlab_compat_corrected')
+        p['auto_attenuation'] = 0
+        result = attenuate_receive(1e12, 1e3, p)
+        self.assertEqual(result[3]['status'], 'bypass')
+        self.assertEqual(result[3]['transmission'], 1)
+
+    def test_attenuated_near_range_recovers_and_reports_diagnostics(self):
+        result = simulate(source(1e-8), dict(mode='matlab_compat_corrected',
+            velocity_m_s=5, seed=31, auto_attenuation=1))
+        self.assertTrue(result['diagnostics']['attenuation']['transmission'] < 1)
+        self.assertEqual(result['diagnostics']['attenuation']['status'], 'applied')
+        self.assertTrue(result['summary']['valid'], result['summary'])
+        self.assertLess(abs(result['summary']['error_m_s']), 1)
+    def test_auto_local_rate_matches_or_limits_both_recovery_chains(self):
+        p = mode_defaults('matlab_compat_corrected')
+        for dead, event_dead, dt in ((30, 50, .5), (100, 50, .5), (0, 1, 2)):
+            p.update(dead_ns=dead, event_dead_ns=event_dead, dt_ns=dt)
+            for signal in (0, 1e4, 1e6, 4e6, 1e8, 1e10):
+                with self.subTest(dead=dead, event_dead=event_dead, dt=dt, signal=signal):
+                    c = dynamic_local_rate(signal, 1e3, p)
+                    self.assertGreaterEqual(c['local_photon_rate_hz'], 0)
+                    self.assertLessEqual(c['local_photon_rate_hz'], c['target_local_rate_hz'])
+                    if c['overloaded']:
+                        self.assertEqual(c['local_photon_rate_hz'], 0)
+                    else:
+                        self.assertLessEqual(c['peak_load'], p['detector_load_limit'] + 1e-14)
+                    if not c['limited'] and signal:
+                        self.assertEqual(c['local_photon_rate_hz'], signal + 1e3)
+
+    def test_auto_rates_ignore_legacy_inputs_and_truth(self):
+        p = mode_defaults('matlab_compat_corrected')
+        a = dynamic_local_rate(1e6, 100, p)
+        p.update(velocity_m_s=90, seed=1)
+        self.assertEqual(a, dynamic_local_rate(1e6, 100, p))
+        settings = dict(mode='matlab_compat_corrected')
+        self.assertEqual(make_request(source(), settings)['key'], make_request(
+            source(), dict(settings, local_rate_hz=123, signal_rate_hz=456))['key'])
+
+    def test_calibrated_limit_requires_local_oscillator_headroom(self):
+        p = mode_defaults('matlab_compat_corrected')
+        signal = (p['detector_load_limit'] * .99 / 50e-9 - p['dark_hz']) / p['efficiency']
+        control = dynamic_local_rate(signal, 0, p)
+        self.assertTrue(control['overloaded'])
+        self.assertEqual(control['local_photon_rate_hz'], 0)
+
+    def test_calibrated_defaults_recover_without_lowering_background(self):
+        for velocity, seed in ((-20, 41), (0, 53), (20, 67)):
+            result = simulate(source(2e-11), dict(mode='matlab_compat_corrected',
+                              velocity_m_s=velocity, seed=seed))
+            self.assertTrue(result['summary']['valid'], result['summary'])
+            self.assertLess(abs(result['summary']['error_m_s']), 1)
+
+    def test_zero_velocity_is_anchored_to_reference_carrier(self):
+        result = simulate(source(2e-11), dict(mode='matlab_compat_corrected',
+                          velocity_m_s=0, seed=53))
+        self.assertTrue(result['summary']['valid'], result['summary'])
+        self.assertEqual(result['summary']['peak_hz'], 80e6)
+        self.assertEqual(result['summary']['velocity_m_s'], 0.0)
+
+    def test_unified_zero_velocity_does_not_interpolate_off_reference_bin(self):
+        result = simulate(source(), dict(velocity_m_s=0, seed=1, pulses=300,
+                                         dead_ns=0, afterpulse_probability=0,
+                                         max_lag_ns=100))
+        self.assertTrue(result['summary']['valid'], result['summary'])
+        self.assertEqual(result['summary']['peak_hz'], 80e6)
+        self.assertEqual(result['summary']['velocity_m_s'], 0.0)
+
+    def test_auto_rate_zero_signal_and_overload_are_invalid(self):
+        settings = dict(mode='matlab_compat_corrected', pulses=32,
+                        window_ns=1000, max_lag_ns=100, auto_attenuation=0)
+        for power in (0, 1e-9):
+            result = simulate(source(power), settings)
+            self.assertFalse(result['summary']['valid'])
+            self.assertIsNone(result['summary']['velocity_m_s'])
+            self.assertEqual(result['diagnostics']['local_photon_rate_hz_actual'], 0)
+            self.assertEqual(result['diagnostics']['signal_photon_rate_hz_actual'],
+                             power / result['diagnostics']['photon_energy_j'])
+            json.dumps(result, allow_nan=False)
+        for power in (-1, float('nan')):
+            with self.assertRaises(ValueError):
+                simulate(source(power), settings)
+
+    def test_mode_defaults_follow_corrected_statistics_requirements(self):
         self.assertEqual(mode_defaults('matlab_compat_corrected')['window_ns'], 5000.0)
         self.assertEqual(mode_defaults('matlab_compat_corrected')['pulses'], 200)
         with self.assertRaises(ValueError):
             simulate(source(), dict(mode='matlab_compat_corrected', pulses=1))
 
-    def test_matlab_compatibility_modes_are_explicit_and_independent(self):
+    def test_attenuation_limits_dark_events_and_zero_signal(self):
+        p = mode_defaults('matlab_compat_corrected')
+        p['attenuation_max_db'] = 0
+        _, _, _, a = attenuate_receive(1e10, 1e3, p)
+        self.assertEqual(a['status'], 'range_limit')
+        self.assertEqual(a['transmission'], 1)
+        p['dark_hz'] = 1e9
+        _, _, _, a = attenuate_receive(1e10, 1e3, p)
+        self.assertEqual(a['status'], 'unrecoverable')
+        result = simulate(source(0), dict(mode='matlab_compat_corrected', pulses=32))
+        self.assertFalse(result['summary']['valid'])
+        result = simulate(source(1e-9), dict(mode='matlab_compat_corrected',
+                          pulses=32, attenuation_max_db=0))
+        self.assertFalse(result['summary']['valid'])
+        self.assertIn('光衰能力不足', result['summary']['reason'])
+
+    def test_attenuation_preserves_source_and_dark_rate(self):
+        src = source(1e-8)
+        result = simulate(src, dict(mode='matlab_compat_corrected', pulses=32, seed=41))
+        a = result['diagnostics']['attenuation']
+        self.assertEqual(src['signal_power_w'], 1e-8)
+        self.assertEqual(result['source'], src)
+        self.assertAlmostEqual(a['signal_photon_rate_hz'] / a['raw_signal_photon_rate_hz'], a['transmission'])
+        self.assertAlmostEqual(a['background_photon_rate_hz'] / a['raw_background_photon_rate_hz'], a['transmission'])
+        self.assertAlmostEqual(result['diagnostics']['local_control']['peak_load'], 6.4)
+        self.assertEqual(result['settings']['dark_hz'], mode_defaults('matlab_compat_corrected')['dark_hz'])
+
+    def test_attenuation_bypass_does_not_change_either_chain(self):
+        settings = dict(mode='matlab_compat_corrected', pulses=32, seed=41)
+        a = simulate(source(2e-11), settings)
+        b = simulate(source(2e-11), dict(settings, auto_attenuation=0))
+        self.assertEqual(a['diagnostics']['attenuation']['transmission'], 1)
+        for key in ('summary', 'spectrum', 'histogram', 'probability_chain', 'event_chain'):
+            self.assertEqual(a[key], b[key])
+
+    def test_corrected_mode_uses_scene_power_and_independent_event_chain(self):
         compat = simulate(source(), dict(mode='matlab_compat_corrected', pulses=32,
                                          window_ns=1000, max_lag_ns=100))
         self.assertEqual(compat['mode'], 'matlab_compat_corrected')
         self.assertTrue(compat['event_chain']['independent_of_fft'])
         self.assertTrue(compat['diagnostics']['source_power_used'])
         self.assertEqual(len(compat['probability_chain']['p']), 2000)
-        raw = simulate(dict(wavelength_m=1550e-9, pulse_width_s=5e-6,
-                            actual_range_m=1000, signal_power_w=1e-10),
-                       dict(mode='matlab_compat_raw'))
-        self.assertEqual(raw['mode'], 'matlab_compat_raw')
-        self.assertFalse(raw['diagnostics']['source_power_used'])
-        self.assertIn('frozen MATLAB', raw['conventions']['input'])
-
     def test_corrected_noise_floor_uses_scene_power(self):
         settings = dict(mode='matlab_compat_corrected', pulses=32,
                         window_ns=1000, max_lag_ns=100, seed=17)
@@ -99,21 +240,14 @@ class ReceiverTests(unittest.TestCase):
         self.assertGreater(half_max_bins, 1)
 
     def test_corrected_gate_does_not_scale_with_dark_prf_tail(self):
-        result = simulate(source(), dict(mode='matlab_compat_corrected', pulses=200,
-                                         max_lag_ns=100))
+        result = simulate(source(1e-13), dict(mode='matlab_compat_corrected', pulses=200,
+                                         max_lag_ns=100, background_power_w=1e-15))
         self.assertEqual(result['settings']['pulses'], 200)
         self.assertLess(result['diagnostics']['effective_window_ns'],
                         result['event_chain']['period_s'] * 1e9)
         self.assertLess(result['diagnostics']['effective_noise_amp'],
                         result['settings']['noise_amp'])
         self.assertTrue(result['summary']['valid'], result['summary'])
-
-    def test_raw_event_histogram_keeps_matlab_fixed_beat(self):
-        src = dict(wavelength_m=1550e-9, pulse_width_s=5e-6,
-                   actual_range_m=1000, signal_power_w=1e-10)
-        a = simulate(src, dict(mode='matlab_compat_raw', velocity_m_s=-20))
-        b = simulate(src, dict(mode='matlab_compat_raw', velocity_m_s=20))
-        self.assertEqual(a['histogram'], b['histogram'])
 
     def test_matlab_arrays_and_histogram_boundaries(self):
         out = probability_fft(0.1, 0.1, dt_s=1e-9, duration_s=32e-9,
@@ -204,6 +338,47 @@ class SourceContractTests(unittest.TestCase):
         path.write_text(path.read_text().replace('1e-10', '2e-10'))
         self.assertNotEqual(old, make_request(self.read(), {})['key'])
 
+    def test_echo_snr_upper_envelope_and_local_dips(self):
+        src = dict(source(), curve_range_m=[100, 200, 300, 400],
+                   curve_snr_db=[20, -5, ECHO_MIN_SNR_DB, -30])
+        for distance, status in ((100, 'passed'), (200, 'blocked'),
+                                 (300, 'passed'), (400, 'blocked')):
+            src.update(actual_range_m=distance, requested_range_m=distance)
+            check = echo_snr_precheck(src)
+            self.assertEqual(check['status'], status)
+            self.assertEqual(check['max_range_m'], 300)
+        src['curve_snr_db'] = [-10] * 4
+        self.assertIsNone(echo_snr_precheck(src)['max_range_m'])
+        result = precheck_result(make_request(src, {}))
+        self.assertFalse(result['summary']['valid'])
+        self.assertEqual(result['histogram']['counts'], [])
+        self.assertNotIn('local_photon_rate_hz_actual', result['diagnostics'])
+        json.dumps(result, allow_nan=False)
+
+    def test_missing_and_nonfinite_snr_are_json_safe_not_false_failures(self):
+        path = self.folder / 'rain_power.csv'
+        path.write_text('range_m,light_rain_power_signal_raw,light_rain_snr_db\n'
+                        '100,1e-10,nan\n200,2e-11,inf\n300,1e-12,-inf\n')
+        src = self.read()
+        self.assertEqual(src['curve_snr_db'], [None, None, None])
+        self.assertEqual(echo_snr_precheck(src)['status'], 'unavailable')
+        self.assertIsNone(precheck_result(make_request(src, {})))
+        src['signal_power_w'] = 0
+        self.assertIsNotNone(precheck_result(make_request(src, {})))
+
+    def test_worker_rejects_low_echo_snr_before_receiver(self):
+        src = self.read()
+        src['curve_snr_db'] = [-40, -50]
+        request = make_request(src, {})
+        request_path, output = self.folder / 'request.json', self.folder / 'result.json'
+        request_path.write_text(json.dumps(request), encoding='utf-8')
+        completed = subprocess.run([sys.executable, str(ROOT / 'src/wind_worker.py'),
+                                    '--request', str(request_path), '--output', str(output)],
+                                   capture_output=True, timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stdout)
+        result = json.loads(output.read_text(encoding='utf-8'))
+        self.assertEqual(result, precheck_result(request))
+
     def test_missing_metadata_and_out_of_range_are_not_silently_replaced(self):
         with self.assertRaises(ValueError):
             read_source(self.folder, self.summary, 'test', 'light_rain', 201)
@@ -212,7 +387,7 @@ class SourceContractTests(unittest.TestCase):
             self.read()
 
     def test_worker_roundtrip_preserves_source(self):
-        request = make_request(self.read(), dict(pulses=5))
+        request = make_request(self.read(), dict(pulses=32))
         request_path, output = self.folder / 'request.json', self.folder / 'result.json'
         request_path.write_text(json.dumps(request), encoding='utf-8')
         completed = subprocess.run([sys.executable, str(ROOT / 'src/wind_worker.py'),

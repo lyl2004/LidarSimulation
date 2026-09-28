@@ -454,7 +454,7 @@ def _trace(x: list, y: list, name: str, color: str,
         "x": x, "y": y, "name": name,
         "mode": "lines",
         "line": {"color": color, "width": 2, "dash": dash},
-        "hovertemplate": "%{y:.4e}<extra>" + name + "</extra>",
+        "hovertemplate": "%{y:.4~e}<extra>" + name + "</extra>",
     }
 
 
@@ -463,13 +463,19 @@ def _layout(title: str, y_label: str, log: bool) -> dict:
         "title": {"text": title, "font": {"size": 15, "color": "#2c3e50"}},
         "xaxis": {
             "title": {"text": "距离  R  (m)", "font": {"size": 11}},
+            "type": "linear",
+            "tickformat": ".0f",
+            "exponentformat": "none",
+            "showexponent": "none",
             "gridcolor": "#e4e4e4", "showgrid": True, "zeroline": False,
         },
         "yaxis": {
             "title": {"text": y_label, "font": {"size": 11}},
             "type": "log" if log else "linear",
+            "tickformat": ".2e" if not log else None,
             "gridcolor": "#e4e4e4", "showgrid": True, "zeroline": False,
             "exponentformat": "power",
+            "showexponent": "all",
         },
         "legend": {
             "orientation": "h", "yanchor": "bottom",
@@ -497,7 +503,7 @@ def _constant_trace(x: list, y: float, name: str, color: str, dash: str = "dash"
         "name": name,
         "mode": "lines",
         "line": {"color": color, "width": 1.3, "dash": dash},
-        "hovertemplate": "%{y:.4e}<extra>" + name + "</extra>",
+        "hovertemplate": "%{y:.4~e}<extra>" + name + "</extra>",
     }
 
 
@@ -1031,8 +1037,8 @@ def _summary_table_payload(summary: dict, cat: str,
         if show_snr:
             snr = sc.get("snr_summary", {}) if isinstance(sc.get("snr_summary"), dict) else {}
             row["SNR@1km (dB)"] = _ff(snr.get("snr_db_at_1000m"), digits=2)
-            row["R(SNR≥3)"] = f"{snr.get('max_range_snr_ge_3'):.0f} m" if isinstance(snr.get("max_range_snr_ge_3"), float) else "—"
-            row["R(SNR≥10)"] = f"{snr.get('max_range_snr_ge_10'):.0f} m" if isinstance(snr.get("max_range_snr_ge_10"), float) else "—"
+            row["R(SNR≥3)"] = f"{_compact_num(snr.get('max_range_snr_ge_3'))} m" if isinstance(snr.get("max_range_snr_ge_3"), float) else "—"
+            row["R(SNR≥10)"] = f"{_compact_num(snr.get('max_range_snr_ge_10'))} m" if isinstance(snr.get("max_range_snr_ge_10"), float) else "—"
         if show_depol:
             row["退偏比  δ"] = _ff(sc.get("depol_ratio"))
         rows.append(row)
@@ -1082,7 +1088,7 @@ def chart_tab(
 ) -> None:
     """Render one tab's complete content area."""
 
-    log_state = [default_log and allow_log]
+    log_state = [default_log]
 
     with ui.column().classes("w-full gap-4"):
 
@@ -1227,7 +1233,7 @@ async def _do_hial_compute(
     # ── 缓存查找 ──────────────────────────────────────────────────────────
     key = _hial_semantic_key(H_m, n0_cm3, sys_c, profile, noise_cfg, wl_nm)
     if _hial_find_entry(key) is not None and _hial_restore_from_cache(key):
-        _finish(f"缓存命中  H={H_m:.0f}m  N₀={n0_cm3:.3e} cm⁻³")
+        _finish(f"缓存命中  H={_compact_num(H_m)}m  N₀={_compact_num(n0_cm3)} cm⁻³")
         return
 
     from path_resolver import resolve_mie_python_executable
@@ -1281,7 +1287,7 @@ async def _do_hial_compute(
             _hial_store_result(key, H_m, n0_cm3)
         except Exception:
             pass
-        _finish(f"计算完成  H={H_m:.0f}m  N₀={n0_cm3:.3e} cm⁻³")
+        _finish(f"计算完成  H={_compact_num(H_m)}m  N₀={_compact_num(n0_cm3)} cm⁻³")
     else:
         _finish(f"计算失败（返回码 {rc}）", ok=False)
 
@@ -1313,13 +1319,10 @@ def highalt_tab() -> None:
             with ui.row().classes("items-center gap-3 mb-2 flex-wrap"):
                 ui.label("回波功率 P(R)").classes("font-semibold text-sm text-gray-700")
                 ui.space()
-                sc_tog = ui.toggle({"log": "对数", "lin": "线性"}, value="log").props("dense").classes("text-xs")
+                ui.label("Y 轴：对数；X 轴：线性").classes("text-xs text-gray-500")
             power_plot = ui.plotly(fig_hial_power(True)).classes("w-full").style("min-height:380px; overflow:hidden")
 
-            def _on_scale(e) -> None:
-                log_state[0] = (e.value == "log")
-                power_plot.update_figure(fig_hial_power(log_state[0]))
-            sc_tog.on_value_change(_on_scale)
+            
 
         # ── SNR 曲线 ──────────────────────────────────────────────────────
         with ui.card().classes("w-full p-4 shadow-none border"):
@@ -1595,20 +1598,24 @@ def _beta_mol_input_from_global(g: dict) -> float | None:
 
 
 def _compact_num(value, *, sig: int = 6) -> str:
-    """Format front-end numbers compactly, keeping scientific notation readable."""
+    """Format displayed values; keep ordinary values plain and long values as 10^n."""
     try:
         v = float(value)
     except Exception:
         return str(value)
     if not math.isfinite(v):
         return str(value)
-    text = f"{v:.{sig}g}"
+    if 1e-3 <= abs(v) <= 1e4:
+        return f"{v:.{sig}g}"
+    text = f"{v:.{sig - 1}e}"
     if "e" not in text.lower():
         return text
     mantissa, exponent = text.lower().split("e", 1)
     sign = "-" if exponent.startswith("-") else ""
     digits = exponent.lstrip("+-").lstrip("0") or "0"
-    return f"{mantissa}e{sign}{digits}"
+    superscript = str(int(f"{sign}{digits}")).translate(str.maketrans(
+        "-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹"))
+    return f"{mantissa} × 10{superscript}"
 
 
 def _state_key_label(key: tuple) -> str:
@@ -1629,11 +1636,15 @@ def _state_key_label(key: tuple) -> str:
 
 
 def _num(label: str, value: float, state_key: tuple, *,
-         step: float | None = None, fmt: str = "%.6g") -> None:
+         step: float | None = None, fmt: str = "%.6g", scale: float = 1.0) -> None:
     """Render a labeled number input and register it in _inputs."""
     display_value = value
     if isinstance(value, (int, float)):
-        display_value = float(value)
+        display_value = float(value) * scale
+        # Keep the native number input editable with ordinary decimal text;
+        # normalized scientific notation is applied to read-only summaries.
+        if fmt == "%.6g":
+            fmt = "%.10g"
     with ui.column().classes("w-full gap-0"):
         with ui.row().classes("items-baseline gap-1 w-full").style("overflow:hidden"):
             ui.html(
@@ -1689,14 +1700,12 @@ def _choice(label: str, value: str, state_key: tuple, options: dict[str, str]) -
 
 def _build_instrument_editor(g: dict) -> None:
     inst = g.get("instrument_parameters", {})
-    _num("λ  (nm)",     g.get("wavelength_nm", 1550.0),         ("cli", "wavelength_nm"))
-    _num("P₀  (W)",     inst.get("laser_peak_power_W", 50.0),   ("cli", "laser_peak_power_W"))
-    _num("τ  (s)",      inst.get("pulse_width_s", 1e-6),        ("cli", "pulse_width_s"), fmt="%.3e")
-    _num("r  (m)",      inst.get("receiver_radius_m", 0.05),    ("cli", "receiver_radius_m"), fmt="%.4f")
-    _num("η",           inst.get("optical_efficiency", 0.8),    ("cli", "optical_efficiency"), fmt="%.4f")
-    ui.separator().classes("my-2")
-    ui.label("接收端噪声 / SNR").classes("text-xs font-semibold text-gray-500")
-    _build_noise_editor(g)
+    _num("激光波长 λ (nm)", g.get("wavelength_nm", 1550.0), ("cli", "wavelength_nm"))
+    _num("脉冲功率 P (W)", inst.get("laser_peak_power_W", 50.0), ("cli", "laser_peak_power_W"))
+    _num("脉宽 τ (ns)", inst.get("pulse_width_s", 1e-6), ("cli", "pulse_width_s"), scale=1e9)
+    _num("半径 r (m)", inst.get("receiver_radius_m", 0.05), ("cli", "receiver_radius_m"), fmt="%.4f")
+    _num("光学效率 η (%)", inst.get("optical_efficiency", 0.8), ("cli", "optical_efficiency"), fmt="%.4f", scale=100.0)
+    # 接收端噪声仍由后台模型提供默认值，但不再作为前端输入项暴露。
 
 
 def _build_global_editor(g: dict) -> None:
@@ -1795,18 +1804,23 @@ def _collect_overrides() -> dict:
             rain.setdefault(scenario, {})[field] = float(val)
         elif key[0] == "cli":
             _, field = key
+            raw = float(val)
+            if field == "pulse_width_s":
+                raw *= 1e-9
+            elif field == "optical_efficiency":
+                raw *= 1e-2
             if field == "molecular-depol-ratio":
-                cli["molecular-depol-ratio"] = float(val)
+                cli["molecular-depol-ratio"] = raw
             elif field == "wavelength_nm":
-                cli["wavelength-nm"] = float(val)
+                cli["wavelength-nm"] = raw
             elif field == "range_max_m":
-                cli["range-max-m"] = float(val)
+                cli["range-max-m"] = raw
             elif field == "range_step_m":
-                cli["range-step-m"] = float(val)
+                cli["range-step-m"] = raw
             elif field == "alpha_mol":
-                cli["alpha-mol"] = float(val)
+                cli["alpha-mol"] = raw
             elif field == "beta_mol":
-                cli["beta-mol"] = float(val)
+                cli["beta-mol"] = raw
         elif key[0] == "noise":
             _, field = key
             if field in {"enabled", "generate_noisy_curve"}:
@@ -1835,14 +1849,19 @@ def _collect_overrides() -> dict:
     ):
         c = 3e8
         area = math.pi * float(r.value) ** 2
-        C = float(p0.value) * c * float(tau.value) * 0.5 * area * float(eta.value)
+        C = float(p0.value) * c * (float(tau.value) * 1e-9) * 0.5 * area * (float(eta.value) * 1e-2)
         cli["system-constant"] = C
 
     instrument: dict[str, float] = {}
     for field in ("laser_peak_power_W", "pulse_width_s", "receiver_radius_m", "optical_efficiency"):
         inp = _inputs.get(("cli", field))
         if inp is not None and inp.value is not None:
-            instrument[field] = float(inp.value)
+            value = float(inp.value)
+            if field == "pulse_width_s":
+                value *= 1e-9
+            elif field == "optical_efficiency":
+                value *= 1e-2
+            instrument[field] = value
     if noise:
         instrument["receiver_noise"] = noise
 
@@ -1970,11 +1989,11 @@ def _format_override_value(key: tuple, value) -> str:
         if key[0] == "cli" and key[1] in {"range_max_m", "range_step_m"}:
             return f"{_compact_num(value)} m"
         if key[0] == "cli" and key[1] == "pulse_width_s":
-            return f"{_compact_num(value)} s"
+            return f"{_compact_num(float(value) * 1e9)} ns"
         if key[0] == "cli" and key[1] == "receiver_radius_m":
             return f"{_compact_num(value)} m"
         if key[0] == "cli" and key[1] == "optical_efficiency":
-            return _compact_num(value)
+            return f"{_compact_num(float(value) * 100)} %"
         if key[0] == "cli" and key[1] in {"alpha_mol", "beta_mol"}:
             return _compact_num(value)
         if key[0] in {"fog", "haze"} and key[-1] == "m_imag":
@@ -2003,7 +2022,12 @@ def _reference_value_for_key(summary: dict, key: tuple):
     if key[0] == "cli":
         _, field = key
         if field in _INSTRUMENT_KEYS:
-            return inst.get(field)
+            ref = inst.get(field)
+            if field == "pulse_width_s" and ref is not None:
+                return float(ref) * 1e9
+            if field == "optical_efficiency" and ref is not None:
+                return float(ref) * 100.0
+            return ref
         if field == "wavelength_nm":
             return g.get("wavelength_nm")
         if field == "range_max_m":
@@ -2791,6 +2815,10 @@ def _reset_to_defaults(refresh_callbacks: list | None = None) -> None:
                 _, field = key
                 val = _DEFAULTS.get(field)
                 if val is not None:
+                    if field == "pulse_width_s":
+                        val = float(val) * 1e9
+                    elif field == "optical_efficiency":
+                        val = float(val) * 100.0
                     inp.value = val
             elif key[0] == "noise":
                 _, field = key
@@ -2868,13 +2896,13 @@ def _populate_inputs_from_summary(summary: dict) -> None:
                 if v is not None: inp.value = v
             elif field == "pulse_width_s":
                 v = inst.get("pulse_width_s")
-                if v is not None: inp.value = v
+                if v is not None: inp.value = float(v) * 1e9
             elif field == "receiver_radius_m":
                 v = inst.get("receiver_radius_m")
                 if v is not None: inp.value = v
             elif field == "optical_efficiency":
                 v = inst.get("optical_efficiency")
-                if v is not None: inp.value = v
+                if v is not None: inp.value = float(v) * 100.0
             elif field == "wavelength_nm":
                 v = g.get("wavelength_nm")
                 if v is not None: inp.value = v
@@ -2933,11 +2961,11 @@ def build_left_panel(summary: dict, chart_refresh_callbacks: list, wind=None) ->
             status_class = _recompute_status_class
 
         # 原有控件只创建一次；二级入口仅改变显隐，不改变参数注册和回调。
-        with ui.expansion("仪器参数", icon="settings", value=True).classes("w-full"):
+        with ui.expansion("系统仿真参数", icon="settings", value=True).classes("w-full"):
             ui.label("修改后点击「重算」生效").classes("text-xs text-amber-600 italic mb-1")
             _build_instrument_editor(g)
-        if wind is not None:
-            wind.build_inputs()
+            if wind is not None:
+                wind.build_inputs(embedded=True)
         secondary = ui.select(
             ["收起", "历史记录", "大气分子参数", "雾 — 场景参数", "雨 — 场景参数",
              "高空低气溶胶浓度", "霾 — 场景参数", "分层大气"],
@@ -3392,11 +3420,11 @@ def _apply_params_json(params: dict, summary: dict) -> None:
             if field == "laser_peak_power_W":
                 inp.value = saved.get("laser_peak_power_W", inst.get("laser_peak_power_W", 50.0))
             elif field == "pulse_width_s":
-                inp.value = saved.get("pulse_width_s", inst.get("pulse_width_s", 1e-6))
+                inp.value = float(saved.get("pulse_width_s", inst.get("pulse_width_s", 1e-6))) * 1e9
             elif field == "receiver_radius_m":
                 inp.value = saved.get("receiver_radius_m", inst.get("receiver_radius_m", 0.05))
             elif field == "optical_efficiency":
-                inp.value = saved.get("optical_efficiency", inst.get("optical_efficiency", 0.8))
+                inp.value = float(saved.get("optical_efficiency", inst.get("optical_efficiency", 0.8))) * 100.0
             elif field == "wavelength_nm":
                 inp.value = g.get("wavelength_nm", 1550.0)
             elif field == "range_max_m":
@@ -3604,42 +3632,12 @@ def index() -> None:
 def _build_right_panel_with_refresh(summary: dict, callbacks: list, wind=None) -> None:
     """Build right panel and register per-tab chart refresh callbacks."""
 
-    # 恢复上次激活的标签页
-    ui_state = _load_ui_state()
-    last_active_tab = ui_state.get("active_tab")
-
-    t_fog, t_rain, t_highalt, t_haze = "雾 · 功率", "雨 · 功率", "高空低气溶胶浓度", "霾 · 功率"
-    t_depol, t_layered, t_snr, t_all = "霾 · 退偏", "分层大气", "信噪比", "全场景对比"
-    names = [t_fog, t_rain, t_highalt, t_haze, t_depol, t_layered, t_snr, t_all]
-    initial = '其他结果' if last_active_tab in names else last_active_tab
-    primary = ui.toggle(['风速', '其他结果'], value=initial if initial in ('风速', '其他结果') else '风速')
-    selected = _ui_state.setdefault('other_results', [last_active_tab] if last_active_tab in names else [])
-
-    def resize_charts():
-        ui.run_javascript("window.dispatchEvent(new Event('resize'))")
-
-    def change_primary(e):
-        _save_ui_state(active_tab=e.value)
-        ui.timer(0.15, resize_charts, once=True)
-
-    primary.on_value_change(change_primary)
-    with ui.column().classes('w-full').bind_visibility_from(primary, 'value', lambda value: value == '风速'):
-        if wind is not None:
-            wind.build_results()
-        else:
-            ui.label('尚无测风结果')
-    checks = {}
-    with ui.expansion('选择其他结果（可多选）', icon='checklist').classes('w-full').bind_visibility_from(
-            primary, 'value', lambda value: value == '其他结果'):
-        for name in names:
-            checks[name] = ui.checkbox(name, value=name in selected)
-
-        def change_selection(_event):
-            _ui_state['other_results'] = [name for name, check in checks.items() if check.value]
-            ui.timer(0.15, resize_charts, once=True)
-
-        for check in checks.values():
-            check.on_value_change(change_selection)
+    # 测风是当前软件的唯一输出主体，右侧固定展示测风四幅图。
+    if wind is not None:
+        wind.build_results()
+    else:
+        ui.label('尚无测风结果')
+    return
 
     def result_panel(name):
         panel = ui.column().classes('w-full').bind_visibility_from(checks[name], 'value')
@@ -3653,7 +3651,7 @@ def _build_right_panel_with_refresh(summary: dict, callbacks: list, wind=None) -
         with result_panel(t_fog):
             chart_tab(
                 fig_builder=fig_fog_power,
-                allow_log=True, default_log=True,
+                allow_log=False, default_log=False,
                 summary=summary, cat="fog",
                 summary_keys=[("radiation_fog","辐射雾"),("advection_fog","平流雾")],
                 show_depol=False,
@@ -3666,7 +3664,7 @@ def _build_right_panel_with_refresh(summary: dict, callbacks: list, wind=None) -
         with result_panel(t_rain):
             chart_tab(
                 fig_builder=fig_rain_power,
-                allow_log=True, default_log=True,
+                allow_log=False, default_log=False,
                 summary=summary, cat="rain",
                 summary_keys=[("light_rain","小雨"),("moderate_rain","中雨"),("heavy_rain","大雨")],
                 show_depol=False,
@@ -3683,7 +3681,7 @@ def _build_right_panel_with_refresh(summary: dict, callbacks: list, wind=None) -
         with result_panel(t_haze):
             chart_tab(
                 fig_builder=fig_haze_power,
-                allow_log=True, default_log=True,
+                allow_log=False, default_log=False,
                 summary=summary, cat="haze",
                 summary_keys=[("urban_industrial_haze","城市/工业型霾"),
                               ("rural_continental_haze","乡村/大陆背景型霾"),
@@ -3781,13 +3779,8 @@ def _build_right_panel_with_refresh(summary: dict, callbacks: list, wind=None) -
                 with ui.row().classes("items-center gap-3 mb-2 flex-wrap"):
                     ui.label("全场景回波功率对比").classes("font-semibold text-sm text-gray-700")
                     ui.space()
-                    sc_tog = ui.toggle({"log":"对数","lin":"线性"}, value="log").props("dense").classes("text-xs")
+                    ui.label("Y 轴：对数；X 轴：线性").classes("text-xs text-gray-500")
                 pwr_plotly = ui.plotly(fig_all_power(True)).classes("w-full").style("min-height:420px; overflow:hidden")
-
-                def _on_all_scale(e) -> None:
-                    log_state_all[0] = (e.value == "log")
-                    pwr_plotly.update_figure(fig_all_power(log_state_all[0]))
-                sc_tog.on_value_change(_on_all_scale)
 
             with ui.card().classes("w-full p-4 shadow-none border"):
                 ui.label("全场景退偏比对比").classes("font-semibold text-sm text-gray-700 mb-2")

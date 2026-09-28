@@ -84,23 +84,14 @@ class WindLayoutTests(unittest.TestCase):
         self.assertEqual(self.wind.histogram.options['series'], [])
         self.assertFalse(set(self.wind.inputs.values()) & set(demo._inputs.values()))
         self.assertGreaterEqual(len(self.callbacks), 13)
-        self.assertEqual(self.wind.request()['settings']['mode'], 'unified_event_mode')
+        self.assertEqual(self.wind.request()['settings']['mode'], 'matlab_compat_corrected')
+        self.assertNotIn('local_rate_hz', self.wind.inputs)
+        self.assertNotIn('signal_rate_hz', self.wind.inputs)
 
     def test_receiver_mode_is_carried_into_request_and_loads_defaults(self):
-        self.wind.mode.value = 'matlab_compat_corrected'
         self.assertEqual(self.wind.request()['settings']['mode'], 'matlab_compat_corrected')
         self.assertEqual(self.wind.request()['settings']['pulses'], 200)
-        # The checked-in default result bundle predates the 1 us pulse update,
-        # so request() safely clamps its untouched default to 200 ns.
-        self.assertEqual(self.wind.request()['settings']['window_ns'], 200)
-        self.wind.mode.value = 'matlab_compat_raw'
-        self.wind.mode_changed()
-        request = self.wind.request()
-        self.assertEqual(request['settings']['mode'], 'matlab_compat_raw')
-        self.assertEqual(request['settings']['window_ns'], 5000)
-        self.assertEqual(request['settings']['pulses'], 1)
-        self.wind.mode.value = 'unified_event_mode'
-        self.wind.mode_changed()
+        self.assertEqual(self.wind.request()['settings']['window_ns'], 5000)
 
     def test_layered_power_chart_has_no_undefined_data_symbol(self):
         chart = demo.fig_layered_power(True)
@@ -117,7 +108,7 @@ class WindSubprocessTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         (self.root / 'src').mkdir()
-        for name in ('wind_io.py', 'wind_worker.py', 'wind_receiver.py', 'spad_detector.py'):
+        for name in ('wind_io.py', 'wind_worker.py', 'wind_receiver.py', 'wind_matlab_receiver.py', 'spad_detector.py'):
             shutil.copy2(ROOT / 'src' / name, self.root / 'src' / name)
         self.summary_path = self.root / 'summary.json'
         self.summary_path.write_text(json.dumps({'global': {'wavelength_nm': 1550,
@@ -138,34 +129,94 @@ class WindSubprocessTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def test_run_render_export_data_and_stale_detection(self):
-        self.wind.inputs['pulses'].value = 300
         await self.wind.run()
         self.assertIsNotNone(self.wind.result, self.log)
         self.assertEqual(self.wind.result['source']['run_id'], 'fixture')
         self.assertEqual(len(self.wind.spectrum.options['series']), 2)
         self.assertEqual(len(self.wind.histogram.options['series']), 1)
         self.assertNotIn('已过期', self.wind.summary.text)
+        self.assertIn('cps', self.wind.photon_summary.text)
+        self.assertIn(' × 10', self.wind.photon_summary.text)
+        self.assertNotIn('e+', self.wind.photon_summary.text)
+        self.assertNotIn('cps', self.wind.detail.text)
+        self.assertNotIn('独立事件链', self.wind.detail.text)
+        self.assertNotIn('默认阈值经仿真标定', self.wind.detail.text)
+        self.assertNotIn('光衰：', self.wind.photon_summary.text)
+        self.assertIn('峰值负荷', self.wind.detail.text)
+        self.assertTrue(self.wind.result['summary']['valid'], self.wind.detail.text)
+        self.assertLess(abs(self.wind.result['summary']['error_m_s']), 1)
         self.wind.inputs['velocity_m_s'].value = -1
         self.assertIn('已过期', self.wind.summary.text)
-        self.wind.inputs['velocity_m_s'].value = 5
+        self.wind.inputs['velocity_m_s'].value = 0
         (self.root / 'maritime_haze_power.csv').write_text('range_m,power_signal_raw\n1000,3e-11\n', encoding='utf-8')
         self.wind.refresh()
         self.assertIn('已过期', self.wind.summary.text)
         self.assertFalse(self.wind.running)
         self.assertIsNone(self.wind.process)
 
-    async def test_corrected_default_clamps_to_legacy_source_pulse_width(self):
-        self.wind.mode.value = 'matlab_compat_corrected'
-        self.wind.mode_changed()
-        self.summary_path.write_text(json.dumps({'global': {'wavelength_nm': 1550,
-            'instrument_parameters': {'pulse_width_s': 2e-7}}}), encoding='utf-8')
-        request = self.wind.request()
-        self.assertEqual(request['settings']['window_ns'], 200)
-        self.assertEqual(self.wind.inputs['window_ns'].value, 200)
+    async def test_old_result_without_rate_diagnostics_still_renders(self):
+        await self.wind.run()
+        self.assertIsNotNone(self.wind.result, self.log)
+        for key in ('local_photon_rate_hz_actual', 'signal_photon_rate_hz_actual',
+                    'local_control', 'detector_load_limit'):
+            self.wind.result['diagnostics'].pop(key, None)
+        self.wind.result['key'] = 'legacy-key'
+        self.wind.refresh()
+        self.assertIn('光子率摘要不可用', self.wind.photon_summary.text)
+        self.assertIn('已过期', self.wind.summary.text)
+        self.wind.result['diagnostics']['attenuation'] = {'attenuation_db': 12.345}
+        self.wind.refresh()
+        self.assertNotIn('光衰：', self.wind.photon_summary.text)
+        self.wind.result['diagnostics']['attenuation'] = None
+        self.wind.refresh()
+        self.assertNotIn('光衰：', self.wind.photon_summary.text)
+
+    async def test_bin_width_ps_roundtrip_and_reset(self):
+        self.assertEqual(self.wind.inputs['dt_ns'].value, 500)
+        self.assertEqual(self.wind.request()['settings']['dt_ns'], 0.5)
+        self.wind.inputs['dt_ns'].value = 250
+        self.assertEqual(self.wind.state['settings']['dt_ns'], 0.25)
+        self.assertEqual(self.wind.request()['settings']['dt_ns'], 0.25)
+        with self.host:
+            restored = WindPanel(self.root, self.wind.source_paths, [], self.wind.state)
+            restored.build_inputs()
+        self.assertEqual(restored.inputs['dt_ns'].value, 250)
+        self.wind.reset()
+        self.assertEqual(self.wind.inputs['dt_ns'].value, 500)
+        self.assertEqual(self.wind.settings()['dt_ns'], 0.5)
+
+    async def test_low_snr_refusal_clears_old_results_and_recovers(self):
+        await self.wind.run()
+        self.assertTrue(self.wind.spectrum.visible)
+        path = self.root / 'maritime_haze_power.csv'
+        path.write_text('range_m,power_signal_raw,snr_db\n500,2e-11,20\n1000,1e-15,-40\n')
+        with patch('wind_ui.asyncio.create_subprocess_exec') as spawn:
+            await self.wind.run()
+            spawn.assert_not_called()
+        self.assertIn('无法计算', self.wind.summary.text)
+        self.assertIn('-40.00 dB', self.wind.summary.text)
+        self.assertIn('可测距离上限：500 m', self.wind.summary.text)
+        self.assertNotIn('门槛', self.wind.summary.text)
+        self.assertNotIn('本振', self.wind.photon_summary.text)
+        self.assertIn('信号光子率', self.wind.photon_summary.text)
+        self.assertFalse(self.wind.spectrum.visible)
+        self.assertFalse(self.wind.histogram.visible)
+        self.assertEqual(self.wind.spectrum.options['series'], [])
+        self.assertEqual(self.wind.histogram.options['series'], [])
+        for chart in (self.wind.power_curve, self.wind.snr_curve):
+            self.assertTrue(chart.visible)
+        json.dumps(self.wind.result, allow_nan=False)
+        self.assertIs(self.wind.state['result'], self.wind.result)
+        self.wind.distance.value = 500
+        self.assertIn('已过期', self.wind.summary.text)
+        await self.wind.run()
+        self.assertTrue(self.wind.spectrum.visible, self.log)
+        self.assertTrue(self.wind.histogram.visible, self.log)
+        self.assertIn('本振光子率', self.wind.photon_summary.text)
+        self.assertNotIn('未计算', self.wind.histogram.options['title']['text'])
+        self.assertEqual(len(self.wind.histogram.options['series']), 1)
 
     async def test_cancel_releases_worker(self):
-        self.wind.inputs['pulses'].value = 20000
-        self.wind.inputs['max_lag_ns'].value = 100
         task = asyncio.create_task(self.wind.run())
         async with asyncio.timeout(10):
             while self.wind.process is None and not task.done():

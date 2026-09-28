@@ -111,10 +111,22 @@ def estimate_spectrum(frequency, spectrum, settings, wavelength_m, event_count, 
     if snr < settings['min_snr_db']:
         result['reason'] = '频谱信噪比不足'
         return result
-    # Sub-bin interpolation improves grid bias, not physical resolution.
-    a, b, c = np.log(np.maximum(whitened[peak-1:peak+2], np.finfo(float).tiny))
-    delta = float(np.clip(0.5 * (a-c) / (a-2*b+c), -0.5, 0.5)) if a-2*b+c else 0.0
-    peak_hz = float(frequency[peak] + delta * (frequency[1] - frequency[0]))
+    # Sub-bin interpolation improves grid bias, not physical resolution.  If
+    # the detected bin is exactly the reference carrier bin, keep the carrier
+    # as-is: noise/broadening can make the log-parabolic fit lean to one side
+    # even when the physical Doppler offset is zero.
+    df = float(frequency[1] - frequency[0])
+    reference_hz = settings['reference_mhz'] * 1e6
+    reference_bin = int(round(reference_hz / df))
+    reference_on_grid = (0 <= reference_bin < len(frequency)
+                         and abs(float(frequency[reference_bin]) - reference_hz)
+                         <= max(1e-6, 1e-9 * df))
+    if peak == reference_bin and reference_on_grid:
+        peak_hz = reference_hz
+    else:
+        a, b, c = np.log(np.maximum(whitened[peak-1:peak+2], np.finfo(float).tiny))
+        delta = float(np.clip(0.5 * (a-c) / (a-2*b+c), -0.5, 0.5)) if a-2*b+c else 0.0
+        peak_hz = float(frequency[peak] + delta * df)
     result.update(valid=True, reason='检出谱峰（理想单距离模型）', peak_hz=peak_hz,
                   velocity_m_s=(peak_hz - settings['reference_mhz'] * 1e6) * wavelength_m / 2)
     return result
@@ -123,7 +135,7 @@ def estimate_spectrum(frequency, spectrum, settings, wavelength_m, event_count, 
 def simulate(source, settings, progress=None):
     settings = dict(settings)
     mode = settings.pop('mode', 'unified_event_mode')
-    if mode in ('matlab_compat_raw', 'matlab_compat_corrected'):
+    if mode == 'matlab_compat_corrected':
         from wind_matlab_receiver import simulate_compat
         return simulate_compat(source, settings, mode, progress)
     if mode != 'unified_event_mode':

@@ -4,7 +4,7 @@ close all;
 %% 参数配置%%
 v = 0;                   %设定风速m/s（反向50m/s,正向100m/s）
 wavelength = 1550e-9;    %波长，固定参数
-bin_width= 0.5e-9;       % bin宽度 500 ps/1ns/2ns 
+bin_width= 0.5e-9;       % 采样间隔/时间 bin 宽度 500 ps/1ns/2ns
 T_total= 5e-6;          % 总时长（最低500ns-5us）
 N_local_pers =1e5;      %本振光子秒计数率 （最低7e4,最高3e6）
 N_signal_pers = 1e5;    %信号光子秒计数率 （最低7e4,最高3e6）
@@ -86,7 +86,7 @@ title('时延分布直方图');
 function [t,evt1,evt2]  =  single_pulse(N_local,N_signal,N_bg)
 %% ========== 参数设置 ==========
 % SPAD 参数
-dt = 500e-12;        % TDC采样步长 50ps
+dt = 500e-12;        % TDC采样间隔 500ps，与主链路 bin_width 一致
 tau_dead = 50e-9;   % 死时间50ns
 eta0 = 0.35;        % 探测效率
 P_ap = 0.3;         % 原生雪崩初始后脉冲概率
