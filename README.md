@@ -37,6 +37,21 @@ pixi run -e mie python -V
 
 `julia_depot/` 是 Julia 依赖目录，不包含解释器，不能作为仿真结果缓存清理。
 
+## Linux Docker Web 部署
+
+Docker 版本以 Linux Web 服务为目标，不启动桌面窗口。主机安装 Docker Engine 和 Docker Compose 后，在项目根目录执行：
+
+```bash
+docker compose build
+docker compose up -d
+```
+
+浏览器访问 `http://主机地址:8000/`。可通过 `LIDAR_PORT=9000 docker compose up -d` 修改主机端口；`JULIA_NUM_THREADS`、`NUMBA_NUM_THREADS` 和 `OMP_NUM_THREADS` 用于限制计算线程。
+
+Compose 启动两个服务：`ui` 提供 NiceGUI 前端，`iitm` 提供 Julia T-matrix HTTP 计算服务。两者共享名为 `lidar-data` 的 Docker volume，保存默认结果初始化副本、缓存、历史记录、输出和日志；删除容器不会删除该 volume。
+
+首次启动 Julia 容器会执行依赖实例化和预编译，因此启动时间可能较长。生产环境应固定镜像 tag，并在升级前备份 `lidar-data` volume。
+
 ## 数据与缓存
 
 - `app/`、`src/`：界面及公共模块。

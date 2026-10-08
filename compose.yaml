@@ -1,0 +1,44 @@
+services:
+  iitm:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.iitm
+    environment:
+      IITM_HOST: 0.0.0.0
+      IITM_PORT: 2700
+      JULIA_NUM_THREADS: ${JULIA_NUM_THREADS:-auto}
+      LIDAR_DATA_ROOT: /var/lib/lidar
+    volumes:
+      - lidar-data:/var/lib/lidar
+    expose: ["2700"]
+    healthcheck:
+      test: ["CMD", "julia", "--project=/opt/lidar/src/julia", "-e", "using HTTP; r=HTTP.get(\"http://127.0.0.1:2700/health\"); exit(r.status == 200 ? 0 : 1)"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 90s
+  ui:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ui
+    environment:
+      LIDAR_DATA_ROOT: /var/lib/lidar
+      LIDAR_HOST: 0.0.0.0
+      LIDAR_PORT: 8000
+      IITM_BASE_URL: http://iitm:2700
+      NUMBA_NUM_THREADS: ${NUMBA_NUM_THREADS:-2}
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-2}
+    ports: ["${LIDAR_PORT:-8000}:8000"]
+    volumes:
+      - lidar-data:/var/lib/lidar
+    depends_on:
+      iitm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "/opt/lidar/docker/healthcheck-ui.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+volumes:
+  lidar-data:

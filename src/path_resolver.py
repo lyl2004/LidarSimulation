@@ -51,9 +51,12 @@ def resolve_julia_executable(explicit_cmd: str | None = None) -> str:
     candidates = [
         explicit_cmd,                                                           # 1. 显式参数
         os.environ.get("JULIA_EXE"),                                           # 2. 环境变量
-        _build_path(os.environ.get("JULIA_BINDIR"), "julia.exe"),            # 3. JULIA_BINDIR
-        _build_path(os.environ.get("LIDAR_INSTALL_DIR"), "julia", "bin", "julia.exe"),  # 4. 安装目录
-        _build_path(_get_project_root(), "julia", "bin", "julia.exe"),       # 5. 项目内候选路径
+        _build_path(os.environ.get("JULIA_BINDIR"), "julia.exe"),            # 3. Windows JULIA_BINDIR
+        _build_path(os.environ.get("JULIA_BINDIR"), "julia"),               # 3b. Linux JULIA_BINDIR
+        _build_path(os.environ.get("LIDAR_INSTALL_DIR"), "julia", "bin", "julia.exe"),  # 4. Windows 安装目录
+        _build_path(os.environ.get("LIDAR_INSTALL_DIR"), "julia", "bin", "julia"),       # 4b. Linux 安装目录
+        _build_path(_get_project_root(), "julia", "bin", "julia.exe"),       # 5. Windows 项目内候选路径
+        _build_path(_get_project_root(), "julia", "bin", "julia"),          # 5b. Linux 项目内候选路径
         "julia",                                                               # 6. PATH 搜索
     ]
 
@@ -93,8 +96,8 @@ def resolve_mie_python_executable(explicit_cmd: str | None = None) -> str:
     candidates = [
         explicit_cmd,                                                           # 1. 显式参数
         os.environ.get("LIDAR_MIE_PYTHON"),                                    # 2. 环境变量
-        _build_path(os.environ.get("LIDAR_INSTALL_DIR"), ".pixi", "envs", "mie", "python.exe"),  # 3. 安装目录
-        _build_path(_get_project_root(), ".pixi", "envs", "mie", "python.exe"),  # 4. 项目内候选路径
+        _build_path(os.environ.get("LIDAR_INSTALL_DIR"), ".pixi", "envs", "mie", "python.exe"),  # 3. Windows 安装目录
+        _build_path(_get_project_root(), ".pixi", "envs", "mie", "python.exe"),  # 4. Windows 项目内候选路径
         sys.executable,                                                         # 5. 当前 Python（回退）
     ]
 
@@ -125,6 +128,14 @@ def get_root() -> Path:
     if install_dir:
         return Path(install_dir)
     return Path(__file__).resolve().parent.parent
+
+
+def get_data_root() -> Path:
+    """获取可写运行数据根目录，容器部署时与代码目录分离。"""
+    configured = os.environ.get("LIDAR_DATA_ROOT")
+    if configured:
+        return Path(configured).expanduser()
+    return get_root()
 
 
 def get_install_dir() -> Path | None:

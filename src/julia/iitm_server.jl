@@ -667,7 +667,8 @@ function main()
     slog("=" ^ 60)
     slog("服务就绪，等待请求...")
 
-    HTTP.serve("127.0.0.1", port; verbose = false, stream = true) do http::HTTP.Stream
+    host = get(ENV, "IITM_HOST", "0.0.0.0")
+    HTTP.serve(host, port; verbose = false, stream = true) do http::HTTP.Stream
         req = http.message
         path = split(String(req.target), '?'; limit = 2)[1]
 

@@ -29,6 +29,7 @@ import mie_numba as mc_numba
 AutoMieQ = phys.AutoMieQ
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+DATA_ROOT = Path(os.environ.get("LIDAR_DATA_ROOT", ROOT_DIR))
 _DIAG_SESSION = get_or_create_session("mie_worker")
 _DIAG_LOGGER = new_component_logger(_DIAG_SESSION, "mie_worker")
 
@@ -52,7 +53,7 @@ def get_default_cpu_limit() -> int:
 def setup_logging(project_name):
     """配置日志系统，输出到文件和控制台"""
     global logger
-    log_dir = ROOT_DIR / "log"
+    log_dir = DATA_ROOT / "log"
     log_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file = log_dir / f"mie_{project_name}_{timestamp}.log"
@@ -78,14 +79,14 @@ def log_msg(msg, level="info"):
 
 def setup_directories(project_name):
     """创建临时目录和输出目录，清理旧的临时文件"""
-    temp_dir = ROOT_DIR / "temp" / "mie" / project_name
+    temp_dir = DATA_ROOT / "temp" / "mie" / project_name
     if temp_dir.exists():
         try:
             shutil.rmtree(temp_dir)
         except Exception as e:
             log_msg(f"Warning: Failed to clean temp dir: {e}", "warning")
     temp_dir.mkdir(parents=True, exist_ok=True)
-    output_dir = ROOT_DIR / "outputs" / "mie" / project_name
+    output_dir = DATA_ROOT / "outputs" / "mie" / project_name
     output_dir.mkdir(parents=True, exist_ok=True)
     return temp_dir, output_dir
 

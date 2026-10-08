@@ -41,10 +41,11 @@ except ImportError:
 # 配置
 # ─────────────────────────────────────────────────────────
 
-JULIA_PORT       = 2700
-JULIA_BASE_URL   = f"http://127.0.0.1:{JULIA_PORT}"
+JULIA_PORT       = int(os.environ.get("IITM_PORT", "2700"))
+JULIA_BASE_URL   = os.environ.get("IITM_BASE_URL", f"http://127.0.0.1:{JULIA_PORT}").rstrip("/")
 HEALTH_ENDPOINT  = f"{JULIA_BASE_URL}/health"
-SIMULATE_ENDPOINT = f"{JULIA_BASE_URL}/simulate/stream" 
+SIMULATE_ENDPOINT = f"{JULIA_BASE_URL}/simulate/stream"
+EXTERNAL_JULIA   = "IITM_BASE_URL" in os.environ
 
 # Julia 服务器启动超时（秒）；Julia 首次 JIT 编译较慢，留足时间
 SERVER_START_TIMEOUT = 120
@@ -74,7 +75,7 @@ def resolve_cpu_limit(cpu_limit: str) -> str:
 
 
 def cleanup_stale_iitm_html(project_name: str, keep_artifacts: list[str]) -> None:
-    output_dir = PROJECT_ROOT / "outputs" / "iitm" / project_name
+    output_dir = Path(os.environ.get("LIDAR_DATA_ROOT", PROJECT_ROOT)) / "outputs" / "iitm" / project_name
     if not output_dir.exists():
         return
     keep = {os.path.basename(str(name)) for name in keep_artifacts if str(name).lower().endswith(".html")}
@@ -217,7 +218,7 @@ def start_julia_server(cpu_limit: str = "auto") -> subprocess.Popen:
     if not server_script.exists():
         raise FileNotFoundError(f"找不到 Julia 服务脚本: {server_script}")
 
-    log_dir = PROJECT_ROOT / "log"
+    log_dir = Path(os.environ.get("LIDAR_DATA_ROOT", PROJECT_ROOT)) / "log"
     log_dir.mkdir(parents=True, exist_ok=True)
     ts  = time.strftime("%Y%m%d_%H%M%S")
     log_path = log_dir / f"julia_server_{ts}.log"
@@ -256,6 +257,9 @@ def ensure_julia_server(cpu_limit: str = "auto") -> bool:
     返回 True 表示服务可用。
     """
     global _julia_proc
+
+    if EXTERNAL_JULIA:
+        return is_server_alive()
 
     info = get_server_info(timeout=3.0)
     if info:

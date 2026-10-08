@@ -1,0 +1,12 @@
+FROM julia:1.12.5-bookworm
+ENV JULIA_DEPOT_PATH=/opt/julia-depot JULIA_NUM_THREADS=auto IITM_HOST=0.0.0.0 IITM_PORT=2700 LIDAR_DATA_ROOT=/var/lib/lidar
+WORKDIR /opt/lidar
+COPY src/julia/Project.toml src/julia/Manifest.toml src/julia/
+RUN julia --project=/opt/lidar/src/julia -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
+COPY src/julia src/julia
+COPY docker/entrypoint-iitm.sh docker/
+RUN useradd --create-home --uid 10001 lidar && mkdir -p /var/lib/lidar /opt/julia-depot \
+    && chown -R lidar:lidar /opt/lidar /opt/julia-depot /var/lib/lidar
+USER lidar
+EXPOSE 2700
+ENTRYPOINT ["/opt/lidar/docker/entrypoint-iitm.sh"]

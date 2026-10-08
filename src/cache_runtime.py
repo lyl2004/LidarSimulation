@@ -9,12 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 try:
-    from .path_resolver import get_root as _get_root
+    from .path_resolver import get_root as _get_root, get_data_root as _get_data_root
 except Exception:  # pragma: no cover - direct script imports use the flat src path.
-    from path_resolver import get_root as _get_root
+    from path_resolver import get_root as _get_root, get_data_root as _get_data_root
 
 
 ROOT = _get_root()
+DATA_ROOT = _get_data_root()
 DEFAULT_RESULT_ID = "default"
 MAX_HISTORY = 10
 CACHE_MAX_VERSIONS = 5
@@ -24,10 +25,11 @@ MAX_HISTORY_DISPLAY_NAME_CHARS = 40
 @dataclass(frozen=True)
 class PathLayout:
     root: Path
+    data_root: Path = DATA_ROOT
 
     @property
     def lidar_root(self) -> Path:
-        return self.root / "temp" / "lidar_1d"
+        return self.data_root / "temp" / "lidar_1d"
 
     @property
     def local_output_root(self) -> Path:

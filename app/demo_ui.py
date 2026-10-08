@@ -33,6 +33,11 @@ from pathlib import Path
 from fastapi.responses import FileResponse, StreamingResponse
 from nicegui import app, ui, background_tasks
 
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "service": "lidar-ui"}
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -43,18 +48,19 @@ if str(_SRC) not in sys.path:
 _TOOLS_DIR = HERE.parent / "tools"
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
-from path_resolver import get_root as _get_root  # noqa: E402
+from path_resolver import get_root as _get_root, get_data_root as _get_data_root  # noqa: E402
 from diagnostics import get_or_create_session, new_component_logger  # noqa: E402
 import cache_keys  # noqa: E402
 import cache_runtime  # noqa: E402
 ROOT       = _get_root()
-_OUTPUTS   = ROOT / "temp" / "lidar_1d" / "outputs_high_precision_latest" / "local"
+DATA_ROOT  = _get_data_root()
+_OUTPUTS   = DATA_ROOT / "temp" / "lidar_1d" / "outputs_high_precision_latest" / "local"
 DOCS       = ROOT / "temp" / "set"
-OVERRIDES  = ROOT / "temp" / "lidar_1d" / "param_overrides.json"
+OVERRIDES  = DATA_ROOT / "temp" / "lidar_1d" / "param_overrides.json"
 MFF_SCRIPT   = ROOT / "temp" / "lidar_1d" / "make_final_figures.py"
 HIAL_SCRIPT  = ROOT / "temp" / "lidar_1d" / "high_altitude_aerosol.py"
-HIAL_OUT_DIR = ROOT / "temp" / "lidar_1d" / "outputs_high_altitude" / "local"
-HIAL_CACHE_DIR = ROOT / "temp" / "lidar_1d" / "outputs_high_altitude" / "cache"
+HIAL_OUT_DIR = DATA_ROOT / "temp" / "lidar_1d" / "outputs_high_altitude" / "local"
+HIAL_CACHE_DIR = DATA_ROOT / "temp" / "lidar_1d" / "outputs_high_altitude" / "cache"
 HIAL_MANIFEST  = HIAL_CACHE_DIR / "manifest.json"
 # 文献对齐种子基准（与 high_altitude_aerosol.py 的 REFERENCE_CALIBRATION 保持一致）
 HIAL_SEED = {
@@ -3843,19 +3849,21 @@ def _startup_self_check() -> list[str]:
         errors.append(f"Mie Python 无执行权限: {mie_python}")
 
     # 2. 检查 Julia 可执行文件
-    try:
-        julia_exe = resolve_julia_executable()
-        julia_path = Path(julia_exe)
-        if not julia_path.exists():
-            errors.append(f"Julia 不存在: {julia_exe}")
-        elif not os.access(julia_path, os.X_OK):
-            errors.append(f"Julia 无执行权限: {julia_exe}")
-    except Exception as e:
-        errors.append(str(e))
+    # Docker Web 部署由独立 IITM 容器提供 Julia；桌面/单机模式仍检查本地 Julia。
+    if not os.environ.get("IITM_BASE_URL"):
+        try:
+            julia_exe = resolve_julia_executable()
+            julia_path = Path(julia_exe)
+            if not julia_path.exists():
+                errors.append(f"Julia 不存在: {julia_exe}")
+            elif not os.access(julia_path, os.X_OK):
+                errors.append(f"Julia 无执行权限: {julia_exe}")
+        except Exception as e:
+            errors.append(str(e))
 
     # 3. 检查关键目录可写性
     critical_dirs = [
-        (ROOT / "temp" / "lidar_1d", "工作目录"),
+        (DATA_ROOT / "temp" / "lidar_1d", "工作目录"),
         (HISTORY_DIR.parent, "历史记录父目录"),
     ]
 
@@ -3943,7 +3951,9 @@ if __name__ in {"__main__", "__mp_main__"}:
 
         ui.run(
             title="启动自检失败",
-            native=True,
+            native=False,
+            host=os.environ.get("LIDAR_HOST", "0.0.0.0"),
+            port=int(os.environ.get("LIDAR_PORT", "8000")),
             window_size=(800, 600),
             reload=False,
             dark=False,
@@ -3952,7 +3962,9 @@ if __name__ in {"__main__", "__mp_main__"}:
 
     ui.run(
         title="大气激光雷达散射特性仿真",
-        native=True,
+        native=False,
+        host=os.environ.get("LIDAR_HOST", "0.0.0.0"),
+        port=int(os.environ.get("LIDAR_PORT", "8000")),
         window_size=(1440, 900),
         reload=False,
         dark=False,
