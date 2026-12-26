@@ -1,7 +1,7 @@
 """Corrected MATLAB-compatible probability FFT and event receiver.
 
 The receiver uses incident photons per sample, scene-derived signal power,
-automatic local-oscillator matching, one detector efficiency, a common gate,
+automatic or manual local-oscillator rates, one detector efficiency, a common gate,
 and recovery after afterpulses.  The old frozen raw sample path was removed so
 all production calculations share the physical input contract.
 """
@@ -10,91 +10,11 @@ import time
 
 import numpy as np
 
-from wind_io import ALGORITHM_VERSION, mode_defaults
+from wind_io import (ALGORITHM_VERSION, attenuate_receive, dynamic_local_rate,
+                     mode_defaults, receive_photon_plan)
 
 H = 6.62607015e-34
 C = 299792458.0
-
-
-def dynamic_local_rate(signal_rate, background_rate, settings):
-    """Bound peak primary-arrival rate times each chain's recovery interval.
-
-    The limit is a model-calibrated margin, not a bound on afterpulse counts or
-    a calibrated accuracy guarantee. Each compatibility channel receives the
-    full optical mean; there is no implicit 50/50 split here.
-    """
-    dt = settings['dt_ns'] * 1e-9
-    recovery = max(1, matlab_round(settings['dead_ns'] / settings['dt_ns']),
-                   matlab_round(settings['event_dead_ns'] / settings['dt_ns'])) * dt
-    limit = settings['detector_load_limit']
-    efficiency, visibility = settings['efficiency'], settings['visibility']
-    target = signal_rate + background_rate if signal_rate > 0 else 0.0
-
-    def load(rate):
-        peak = rate + signal_rate + background_rate + 2 * visibility * math.sqrt(rate * signal_rate)
-        return (efficiency * peak + settings['dark_hz']) * recovery
-
-    baseline = load(0.0)
-    # Offline calibration found recovery artifacts when almost no LO budget
-    # remains. Reserve 5% of the peak budget before permitting a measurement.
-    baseline_limit = .95 * limit
-    overloaded = baseline >= baseline_limit
-    if overloaded or efficiency == 0 or visibility == 0:
-        actual = 0.0
-    elif load(target) <= limit:
-        actual = target
-    else:
-        lo, hi = 0.0, target
-        for _ in range(60):
-            mid = (lo + hi) * 0.5
-            if load(mid) <= limit:
-                lo = mid
-            else:
-                hi = mid
-        actual = lo
-    mean = actual + signal_rate + background_rate
-    return dict(target_local_rate_hz=target, local_photon_rate_hz=actual,
-                limited=actual < target, overloaded=overloaded,
-                peak_load=load(actual), baseline_load=baseline, load_limit=limit,
-                baseline_load_limit=baseline_limit, reserve_fraction=.05,
-                recovery_s=recovery,
-                modulation_depth=2 * visibility * math.sqrt(actual * signal_rate) / mean if mean else 0.0)
-
-
-def attenuate_receive(signal_rate, background_rate, settings):
-    """Ideal common receive-arm attenuation before LO mixing and Poisson draws.
-
-    Background is assumed to enter through the same receive path as signal.
-    Dark events, QE, LO and source metadata are never attenuated here.
-    """
-    before = dynamic_local_rate(signal_rate, background_rate, settings)
-    transmission, status = 1.0, 'bypass'
-    target_load = settings['attenuation_target_fraction'] * settings['detector_load_limit']
-    if settings['auto_attenuation'] and before['overloaded']:
-        recovery = before['recovery_s']
-        budget = target_load - settings['dark_hz'] * recovery
-        target_local = before['target_local_rate_hz']
-        matched_peak = (signal_rate + background_rate + target_local
-                        + 2 * settings['visibility'] * math.sqrt(signal_rate * target_local))
-        optical_load = settings['efficiency'] * matched_peak * recovery
-        if budget <= 0 or optical_load <= 0:
-            status = 'unrecoverable'
-        else:
-            required = min(1.0, budget / optical_load)
-            minimum = 10 ** (-settings['attenuation_max_db'] / 10)
-            transmission = max(minimum, required)
-            status = 'range_limit' if required < minimum else 'applied'
-    # Preserve the original floating-point path exactly when bypassed.
-    signal = signal_rate if transmission == 1 else signal_rate * transmission
-    background = background_rate if transmission == 1 else background_rate * transmission
-    control = before if transmission == 1 else dynamic_local_rate(signal, background, settings)
-    diagnostic = dict(status=status, transmission=transmission,
-        attenuation_db=-10 * math.log10(transmission), target_peak_load=target_load,
-        max_attenuation_db=settings['attenuation_max_db'],
-        raw_signal_photon_rate_hz=signal_rate, raw_background_photon_rate_hz=background_rate,
-        signal_photon_rate_hz=signal, background_photon_rate_hz=background,
-        baseline_load_before=before['baseline_load'])
-    return signal, background, control, diagnostic
 
 
 def matlab_round(value):
@@ -300,7 +220,8 @@ def simulate_compat(source, settings, mode, progress=None):
     if p['pulses'] < 32:
         raise ValueError('MATLAB 修正版至少需要 32 个累计脉冲')
     dt, duration = p['dt_ns']*1e-9, p['window_ns']*1e-9
-    wavelength = float(p['wavelength_nm']) * 1e-9
+    wavelength = float(source['wavelength_m'])
+    p['wavelength_nm'] = wavelength * 1e9
     if not math.isfinite(wavelength) or wavelength <= 0:
         raise ValueError('来源波长无效')
     energy = H*C/wavelength
@@ -309,9 +230,7 @@ def simulate_compat(source, settings, mode, progress=None):
     source_power = float(source['signal_power_w'])
     if not math.isfinite(source_power) or source_power < 0:
         raise ValueError('来源信号功率无效')
-    signal_rate = source_power / energy
-    background_rate = float(p['background_power_w']) / energy
-    signal_rate, background_rate, control, attenuation = attenuate_receive(signal_rate, background_rate, p)
+    signal_rate, background_rate, control, attenuation = receive_photon_plan(source, p)
     p['local_rate_hz'] = control['local_photon_rate_hz']
     p['signal_rate_hz'] = signal_rate
     local, signal = p['local_rate_hz'] * dt, signal_rate * dt
@@ -431,7 +350,7 @@ def simulate_compat(source, settings, mode, progress=None):
                                  configured_local_rate_hz=local/dt,
                                  signal_photon_rate_hz_actual=signal/dt,
                                  local_photon_rate_hz_actual=local/dt,
-                                 local_rate_auto=True,
+                                 local_rate_auto='local_rate_override_hz' not in p,
                                  local_rate_limited=control['limited'],
                                  detector_load_limit=p['detector_load_limit'],
                                  local_control=control,
@@ -447,7 +366,7 @@ def simulate_compat(source, settings, mode, progress=None):
                                  snr='10log10((peak amplitude² - mean off-peak amplitude²)/mean off-peak amplitude²); Gaussian correlation-noise family-wise bound alpha=0.001; uncalibrated detector SNR',
                                  lag='all within-period t_ch1-t_ch2 pairs; [left,right), final right edge inclusive',
                                  model='independent probability FFT and two Poisson channels, each receives full configured mean (no 50/50 optical split)',
-                                 input='scene signal power converted to photons/bin; automatic LO limited by peak primary-arrival rate times the larger quantized recovery interval (including one bin); ideal rectangular single-range coherent field',
+                                 input='scene signal power converted to photons/bin; automatic or manual LO bounded by peak primary-arrival rate times the larger quantized recovery interval (including one bin); ideal rectangular single-range coherent field',
                                  limitations='two chains do not share events; probability-chain significance does not establish real SPAD velocity accuracy',
                                  attenuation='common signal/background receive-arm attenuation before LO mixing; dark counts unaffected; source power preserved',
                                  doppler='per-pulse Gaussian velocity offsets and optional Gaussian spectral broadening; defaults are 2 m/s and 4 m/s'))

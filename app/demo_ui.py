@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """1D Lidar Simulation — Demo UI
 
-Left panel  : editable simulation parameters (instrument / global /
+Left panel  : editable simulation parameters (global /
               per-scenario optical + particle-distribution specs)
               with a recompute control section at the bottom.
 Right panel : wind retrieval by default; eight original result groups remain
@@ -27,16 +27,23 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from pathlib import Path
+from urllib.parse import urlencode
 
-from fastapi.responses import FileResponse, StreamingResponse
-from nicegui import app, ui, background_tasks
+from fastapi import HTTPException
+from fastapi.responses import FileResponse, Response
+from nicegui import app, ui, background_tasks, core
+from starlette.background import BackgroundTask
 
 
 @app.get("/health")
 def health_check():
     return {"status": "ok", "service": "lidar-ui"}
+
+ui.colors(primary="rgb(112, 71, 197)")
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -98,17 +105,32 @@ def _diag_update_gui_summary(payload: dict, *, status: str | None = None) -> Non
 _DEFAULT_RESULT_DIR = cache_runtime.LAYOUT.default_result_root
 _DEFAULT_RESULT_ID = cache_runtime.DEFAULT_RESULT_ID
 
+# Freeze the instrument at the bundled default result's values. These must
+# also be sent on recompute, independently of visible controls or history.
+_FIXED_WAVELENGTH_NM = 1550.0
+_FIXED_INSTRUMENT = {
+    'laser_peak_power_W': 10,
+    'pulse_width_s': 1e-6,
+    'receiver_radius_m': 0.05,
+    'optical_efficiency': 0.8,
+}
+
 # ---------------------------------------------------------------------------
 # Active-run pointers — mutable, switched when user loads a history entry
 # ---------------------------------------------------------------------------
 _active_data_dir:    Path = _OUTPUTS / "data"
 _active_figures_dir: Path = _OUTPUTS / "figures"
 _active_summary:     Path = _OUTPUTS / "summary.json"
-_csv_cache: dict[str, dict[str, list[float]]] = {}
+_active_run_id: str | None = None
+_csv_cache: dict[Path, dict[str, list[float]]] = {}
+
+
+def _web_mode() -> bool:
+    return os.environ.get("LIDAR_WEB_MODE", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _refresh_active_paths(run_id: str | None = None) -> str | None:
-    global _active_data_dir, _active_figures_dir, _active_summary
+    global _active_data_dir, _active_figures_dir, _active_summary, _active_run_id
     paths = cache_runtime.get_run_paths(run_id)
     new_data = paths["data"]
     if new_data != _active_data_dir:
@@ -116,12 +138,28 @@ def _refresh_active_paths(run_id: str | None = None) -> str | None:
     _active_data_dir = new_data
     _active_figures_dir = paths["figures"]
     _active_summary = paths["summary"]
-    return paths.get("run_id")
+    _active_run_id = paths["run_id"]
+    return _active_run_id
+
+
+def _set_page_result(run_id: str | None, client) -> None:
+    if _web_mode() and client is not None:
+        client.storage["result_paths"] = cache_runtime.get_run_paths(run_id)
+
+
+def _page_result_paths():
+    client = _current_client_or_none() if _web_mode() else None
+    return client.storage.get("result_paths") if client is not None else None
+
+
+def _page_run_id() -> str | None:
+    paths = _page_result_paths()
+    return paths["run_id"] if paths is not None else _active_run_id
 
 # Convenient aliases used throughout the file (read via functions, not directly)
-def _DATA_DIR()   -> Path: return _active_data_dir
-def _FIGURES()    -> Path: return _active_figures_dir
-def _SUMMARY()    -> Path: return _active_summary
+def _DATA_DIR()   -> Path: return (_page_result_paths() or {}).get("data", _active_data_dir)
+def _FIGURES()    -> Path: return (_page_result_paths() or {}).get("figures", _active_figures_dir)
+def _SUMMARY()    -> Path: return (_page_result_paths() or {}).get("summary", _active_summary)
 
 # Keep legacy names for static mount (always the default output dir)
 FIGURES  = _OUTPUTS / "figures"
@@ -172,24 +210,22 @@ def _build_csv_bytes(export_name: str, data_dir: Path) -> bytes | None:
         return None
     src_csv, x_col, y_col = curve
     src = data_dir / src_csv
-    if not src.exists():
+    if not src.is_file():
         return None
-    rows: list[dict] = []
-    with open(src, newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
-    actual_y_col = y_col
-    if rows and actual_y_col not in rows[0] and actual_y_col.endswith("power_signal_raw"):
-        fallback_y_col = actual_y_col.replace("power_signal_raw", "power_observed_raw")
-        if fallback_y_col in rows[0]:
-            actual_y_col = fallback_y_col
     buf = io.StringIO()
     writer = csv.writer(buf)
-    for row in rows:
-        try:
-            writer.writerow([row[x_col], row[actual_y_col]])
-        except KeyError:
-            continue
-    return buf.getvalue().encode("utf-8")
+    with src.open(newline="", encoding="utf-8-sig") as f:
+        rows = csv.DictReader(f)
+        columns = rows.fieldnames or []
+        if y_col not in columns and y_col.endswith("power_signal_raw"):
+            y_col = y_col.replace("power_signal_raw", "power_observed_raw")
+        if x_col not in columns or y_col not in columns:
+            return None
+        for row in rows:
+            x, y = row[x_col], row[y_col]
+            if x not in (None, "") and y not in (None, ""):
+                writer.writerow((x, y))
+    return buf.getvalue().encode("utf-8") if buf.tell() else None
 
 
 # ---------------------------------------------------------------------------
@@ -231,73 +267,141 @@ async def _native_save(data: bytes, default_name: str,
         ui.notify(f"保存失败：{e}", type="negative")
 
 
+def _export_paths(run_id: str | None):
+    if run_id is not None and (not re.fullmatch(r"[A-Za-z0-9_-]+", run_id) or not cache_runtime.run_exists(run_id)):
+        raise HTTPException(404, "找不到请求的仿真结果")
+    return cache_runtime.get_run_paths(run_id)
+
+
+def _export_url(path: str) -> str:
+    run_id = _page_run_id()
+    return f"{path}?{urlencode({'run_id': run_id})}" if _web_mode() and run_id else path
+
+
+def _attachment(name: str) -> dict[str, str]:
+    return {"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"}
+
+
 @app.get("/export/csv/{fname}")
-async def export_csv(fname: str):
-    data = _build_csv_bytes(fname, _DATA_DIR())
+def export_csv(fname: str, run_id: str | None = None):
+    data = _build_csv_bytes(fname, _export_paths(run_id)["data"])
     if data is None:
-        from fastapi import Response as R
-        return R(status_code=404)
-    return StreamingResponse(
-        iter([data]),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
-    )
+        raise HTTPException(404, "没有可导出的曲线数据")
+    return Response(data, media_type="text/csv", headers=_attachment(fname))
 
 
 @app.get("/export/img/{slug}/{ext}")
-async def export_img(slug: str, ext: str):
-    if ext not in ("png", "svg"):
-        from fastapi import Response as R
-        return R(status_code=404)
-    path = _FIGURES() / f"{slug}.{ext}"
-    if not path.exists():
-        from fastapi import Response as R
-        return R(status_code=404)
+def export_img(slug: str, ext: str, run_id: str | None = None, preview: bool = False):
+    if ext not in ("png", "svg") or not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
+        raise HTTPException(404, "找不到请求的图像")
+    path = _export_paths(run_id)["figures"] / f"{slug}.{ext}"
+    if not path.is_file():
+        raise HTTPException(404, "找不到请求的图像")
     media = "image/png" if ext == "png" else "image/svg+xml"
-    return FileResponse(
-        str(path), media_type=media,
-        headers={"Content-Disposition": f'attachment; filename="{slug}.{ext}"'},
-    )
+    headers = {"Cache-Control": "no-store"} if preview else _attachment(path.name)
+    return FileResponse(path, media_type=media, headers=headers)
+
+
+def _write_results_zip(target, paths, *, include_source: bool = False) -> int:
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
+        for export_name in _EXPORT_CURVES:
+            csv_bytes = _build_csv_bytes(export_name, paths["data"])
+            if csv_bytes is not None:
+                zf.writestr(f"data/{export_name}", csv_bytes)
+        for path in sorted(paths["figures"].iterdir()) if paths["figures"].is_dir() else ():
+            if path.is_file() and path.suffix in (".png", ".svg"):
+                zf.write(path, f"figures/{path.name}")
+        if include_source:
+            for path in sorted(paths["data"].glob("*.csv")):
+                if path.is_file():
+                    zf.write(path, f"raw_data/{path.name}")
+            for key in ("summary", "params"):
+                path = paths[key]
+                if path.is_file():
+                    zf.write(path, path.name)
+        return len(zf.filelist)
 
 
 @app.get("/export/all.zip")
-async def export_all_zip():
-    import zipfile
-    data_dir  = _DATA_DIR()
-    figs_dir  = _FIGURES()
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for export_name in _EXPORT_CURVES:
-            csv_bytes = _build_csv_bytes(export_name, data_dir)
-            if csv_bytes is not None:
-                zf.writestr(f"data/{export_name}", csv_bytes)
-        if figs_dir.exists():
-            for p in sorted(figs_dir.glob("*.png")):
-                zf.write(p, f"figures/{p.name}")
-            for p in sorted(figs_dir.glob("*.svg")):
-                zf.write(p, f"figures/{p.name}")
-    buf.seek(0)
+def export_all_zip(run_id: str | None = None):
+    paths = _export_paths(run_id)
+    folder = tempfile.TemporaryDirectory(prefix="lidar-export-")
+    target = Path(folder.name) / "results.zip"
+    try:
+        if not _write_results_zip(target, paths, include_source=_web_mode()):
+            raise HTTPException(404, "没有可导出的仿真结果")
+    except FileNotFoundError as exc:
+        folder.cleanup()
+        raise HTTPException(404, "仿真结果文件已移除，请刷新后重试") from exc
+    except Exception:
+        folder.cleanup()
+        raise
+    batch = paths["run_id"] or "local"
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    return StreamingResponse(
-        iter([buf.getvalue()]),
-        media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="lidar_results_{ts}.zip"'},
-    )
+    name = f"lidar_results_{batch}_{ts}.zip" if _web_mode() else f"lidar_results_{ts}.zip"
+    return FileResponse(target, media_type="application/zip", headers=_attachment(name),
+                        background=BackgroundTask(folder.cleanup))
+
+
+async def _download_curve(name: str) -> None:
+    try:
+        data = await asyncio.to_thread(_build_csv_bytes, name, _DATA_DIR()) if _web_mode() else _build_csv_bytes(name, _DATA_DIR())
+    except (OSError, UnicodeError, csv.Error):
+        ui.notify("无法读取曲线数据，请检查结果文件", type="negative")
+        return
+    if data is None:
+        ui.notify("没有可导出的曲线数据，请检查当前结果", type="warning")
+    elif _web_mode():
+        ui.download.content(data, name, "text/csv")
+    else:
+        await _native_save(data, name, [("CSV file", "*.csv")])
+
+
+async def _download_image(slug: str, ext: str) -> None:
+    path = _FIGURES() / f"{slug}.{ext}"
+    if not path.is_file():
+        ui.notify("图像文件不存在，请先重算", type="warning")
+    elif _web_mode():
+        ui.download.from_url(_export_url(f"/export/img/{slug}/{ext}"), path.name)
+    else:
+        await _native_save(path.read_bytes(), path.name, [(f"{ext.upper()} image", f"*.{ext}")])
+
+
+async def _download_results_zip() -> bool:
+    url = json.dumps(_export_url("/export/all.zip"))
+    try:
+        downloaded = await ui.run_javascript(f"""
+            const response = await fetch({url});
+            if (!response.ok) return false;
+            const link = document.createElement('a');
+            link.href = URL.createObjectURL(await response.blob());
+            link.download = response.headers.get('Content-Disposition').split('"')[1];
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            return true;
+        """, timeout=120)
+    except (TimeoutError, RuntimeError):
+        downloaded = False
+    if not downloaded:
+        ui.notify("结果包下载失败，请检查当前结果后重试", type="negative")
+    return bool(downloaded)
 
 # ---------------------------------------------------------------------------
 # Colour palette
 # ---------------------------------------------------------------------------
 PAL: dict[str, str] = {
-    "radiation_fog":          "#000000",   # 黑
-    "advection_fog":          "#0000cc",   # 蓝
-    "urban_industrial_haze":  "#cc0000",   # 红
-    "rural_continental_haze": "#006600",   # 深绿
-    "dust_desert_haze":       "#cc6600",   # 深橙
-    "maritime_haze":          "#6600cc",   # 深紫
-    "light_rain":             "#0099cc",   # 青蓝
-    "moderate_rain":          "#004499",   # 深蓝
-    "heavy_rain":             "#000033",   # 近黑蓝
-    "layered_atmosphere":     "#cc00cc",   # 品红
+    "radiation_fog":          "#6f42c1",   # 紫
+    "advection_fog":          "#2878c7",   # 蓝
+    "urban_industrial_haze":  "#d15373",   # 玫红
+    "rural_continental_haze": "#348b68",   # 绿
+    "dust_desert_haze":       "#c17b32",   # 琥珀
+    "maritime_haze":          "#7956b3",   # 淡紫
+    "light_rain":             "#258ba3",   # 青
+    "moderate_rain":          "#4167b2",   # 靛蓝
+    "heavy_rain":             "#46506f",   # 石板蓝
+    "layered_atmosphere":     "#a34fa8",   # 紫红
 }
 
 # ---------------------------------------------------------------------------
@@ -305,13 +409,13 @@ PAL: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# CSV cache — keyed by filename, invalidated when active data dir changes
+# CSV cache — keyed by source path, invalidated when active data dir changes
 # ---------------------------------------------------------------------------
 
 def load_csv(fname: str) -> dict[str, list[float]]:
-    if fname in _csv_cache:
-        return _csv_cache[fname]
     p = _DATA_DIR() / fname
+    if p in _csv_cache:
+        return _csv_cache[p]
     if not p.exists():
         return {}
     try:
@@ -345,7 +449,7 @@ def load_csv(fname: str) -> dict[str, list[float]]:
                         out.setdefault(k, []).append(float(v))
                     except (ValueError, TypeError):
                         out.setdefault(k, []).append(0.0)
-    _csv_cache[fname] = out
+    _csv_cache[p] = out
     return out
 
 
@@ -408,9 +512,12 @@ def save_run_to_history(params: dict, label: str = "", precision: str | None = N
     return str(result["run_id"])
 
 
-def load_run(run_id: str) -> dict:
+def load_run(run_id: str, *, client=None) -> dict:
     cache_runtime.set_active_view(run_id)
     _refresh_active_paths(run_id)
+    _set_page_result(run_id, client or _current_client_or_none())
+    if _web_mode() and client is not None:
+        return cache_runtime.load_run_summary(run_id)
     return load_summary()
 
 
@@ -466,20 +573,22 @@ def _trace(x: list, y: list, name: str, color: str,
 
 def _layout(title: str, y_label: str, log: bool) -> dict:
     return {
-        "title": {"text": title, "font": {"size": 15, "color": "#2c3e50"}},
+        "title": {"text": title, "font": {"size": 15, "color": "#392b4d"}},
         "xaxis": {
             "title": {"text": "距离  R  (m)", "font": {"size": 11}},
             "type": "linear",
             "tickformat": ".0f",
             "exponentformat": "none",
             "showexponent": "none",
-            "gridcolor": "#e4e4e4", "showgrid": True, "zeroline": False,
+            "gridcolor": "#e8e2ef", "showgrid": True, "zeroline": False,
+            "color": "#655d70",
         },
         "yaxis": {
             "title": {"text": y_label, "font": {"size": 11}},
             "type": "log" if log else "linear",
             "tickformat": ".2e" if not log else None,
-            "gridcolor": "#e4e4e4", "showgrid": True, "zeroline": False,
+            "gridcolor": "#e8e2ef", "showgrid": True, "zeroline": False,
+            "color": "#655d70",
             "exponentformat": "power",
             "showexponent": "all",
         },
@@ -491,8 +600,9 @@ def _layout(title: str, y_label: str, log: bool) -> dict:
         },
         "margin": {"l": 65, "r": 20, "t": 80, "b": 55},
         "autosize": True,
-        "plot_bgcolor": "#fafafa",
+        "plot_bgcolor": "#fdfcff",
         "paper_bgcolor": "#ffffff",
+        "font": {"color": "#4d4558", "family": "Arial, sans-serif"},
         "hovermode": "x unified",
     }
 
@@ -750,8 +860,11 @@ def _hial_restore_from_cache(key: str) -> bool:
 
 
 def _hial_seed_key() -> str:
-    """种子条目的语义键（无 profile/noise/sys_c 覆盖，波长固定 1550nm）。"""
-    return _hial_semantic_key(HIAL_SEED["height_m"], HIAL_SEED["n0_cm3"], None, {}, {},
+    """种子条目的语义键，采用当前固定仪器参数。"""
+    inst = _FIXED_INSTRUMENT
+    sys_c = (inst['laser_peak_power_W'] * 3e8 * inst['pulse_width_s'] * .5
+             * math.pi * inst['receiver_radius_m'] ** 2 * inst['optical_efficiency'])
+    return _hial_semantic_key(HIAL_SEED["height_m"], HIAL_SEED["n0_cm3"], sys_c, {}, {},
                               HIAL_SEED["wavelength_nm"])
 
 
@@ -1152,50 +1265,44 @@ def chart_tab(
                     for label, slug in ref_images:
                         with ui.column().classes("w-full gap-1"):
                             ui.label(label).classes("text-xs text-gray-500 font-medium")
-                            img_url = f"/export/img/{slug}/png"
-                            png_in_active = _FIGURES() / f"{slug}.png"
-                            if png_in_active.exists():
-                                ui.image(img_url).classes("w-full rounded border")
-                            else:
-                                ui.label("（图像尚未生成）").classes("text-xs text-yellow-600")
+                            preview = ui.image().classes("w-full rounded border")
                             with ui.row().classes("gap-2 items-center"):
                                 ui.label("下载：").classes("text-sm text-gray-400")
-                                if png_in_active.exists():
-                                    async def _dl_png(_slug=slug) -> None:
-                                        p = _FIGURES() / f"{_slug}.png"
-                                        if p.exists():
-                                            await _native_save(p.read_bytes(), f"{_slug}.png",
-                                                               [("PNG image", "*.png")])
-                                    ui.button("PNG", on_click=_dl_png).props(
-                                        "dense flat"
-                                    ).classes("text-sm text-blue-600")
-                                svg_path = _FIGURES() / f"{slug}.svg"
-                                if svg_path.exists():
-                                    async def _dl_svg(_slug=slug) -> None:
-                                        p = _FIGURES() / f"{_slug}.svg"
-                                        if p.exists():
-                                            await _native_save(p.read_bytes(), f"{_slug}.svg",
-                                                               [("SVG image", "*.svg")])
-                                    ui.button("SVG", on_click=_dl_svg).props(
-                                        "dense flat"
-                                    ).classes("text-sm text-blue-600")
+                                async def _dl_png(_slug=slug) -> None:
+                                    await _download_image(_slug, "png")
+                                async def _dl_svg(_slug=slug) -> None:
+                                    await _download_image(_slug, "svg")
+                                png_button = ui.button("PNG", on_click=_dl_png, color="rgb(112, 71, 197)").props(
+                                    "dense unelevated"
+                                ).style("color: white;").classes("text-sm")
+                                svg_button = ui.button("SVG", on_click=_dl_svg, color="rgb(112, 71, 197)").props(
+                                    "dense unelevated"
+                                ).style("color: white;").classes("text-sm")
+
+                            def _refresh_reference(_slug=slug, _preview=preview, _png=png_button, _svg=svg_button):
+                                directory = _FIGURES()
+                                png_exists = (directory / f"{_slug}.png").is_file()
+                                url = _export_url(f"/export/img/{_slug}/png")
+                                separator = "&" if "?" in url else "?"
+                                _preview.set_source(f"{url}{separator}preview=true" if png_exists else "")
+                                _preview.set_visibility(png_exists)
+                                _png.set_visibility(png_exists)
+                                _svg.set_visibility((directory / f"{_slug}.svg").is_file())
+
+                            _refresh_reference()
+                            if callbacks is not None:
+                                callbacks.append(_refresh_reference)
 
         # ── CSV downloads ─────────────────────────────────────────────────
         if csv_links:
             with ui.row().classes("items-center gap-3 flex-wrap pt-1"):
                 ui.label("数据下载：").classes("text-sm text-gray-500 font-medium")
                 for label, export_name in csv_links:
-                    curve = _EXPORT_CURVES.get(export_name)
-                    if curve:
-                        src_csv = curve[0]
-                        if (_DATA_DIR() / src_csv).exists():
-                            async def _dl_csv(_name=export_name) -> None:
-                                data = _build_csv_bytes(_name, _DATA_DIR())
-                                if data is not None:
-                                    await _native_save(data, _name, [("CSV file", "*.csv")])
-                            ui.button(f"↓ {label}", on_click=_dl_csv).props(
-                                    "dense flat"
-                            ).classes("text-sm font-mono text-green-700")
+                    async def _dl_csv(_name=export_name) -> None:
+                        await _download_curve(_name)
+                    ui.button(
+                        f"↓ {label}", on_click=_dl_csv, color="rgb(112, 71, 197)"
+                    ).props("dense unelevated").style("color: white;").classes("text-sm font-mono")
 
 
 async def _do_hial_compute(
@@ -1304,11 +1411,11 @@ def highalt_tab() -> None:
 
     with ui.column().classes("w-full gap-4"):
         # ── 控制栏 ────────────────────────────────────────────────────────
-        with ui.card().classes("w-full p-3 shadow-none border bg-gray-50"):
+        with ui.card().classes("w-full p-3 shadow-none border bg-purple-50"):
             with ui.row().classes("items-center gap-3 flex-wrap"):
-                compute_btn = ui.button("▶ 计算", icon="play_arrow").props("dense").classes(
-                    "text-sm font-semibold bg-purple-700 text-white"
-                )
+                compute_btn = ui.button(
+                    "▶ 计算", icon="play_arrow", color="rgb(112, 71, 197)"
+                ).props("dense unelevated").style("color: white;").classes("text-sm font-semibold")
                 status_lbl = ui.label("就绪 — 在左侧输入 H 和 N₀ 后点击计算").classes(
                     "text-xs text-gray-500"
                 )
@@ -1379,11 +1486,17 @@ def highalt_tab() -> None:
             ui.label("数据下载：").classes("text-sm text-gray-500 font-medium")
             async def _dl_hial_csv() -> None:
                 p = HIAL_OUT_DIR / "data" / "high_altitude_aerosol_power.csv"
-                if p.exists():
+                if _web_mode() and _hial_running:
+                    ui.notify("高空结果正在更新，请计算完成后下载", type="warning")
+                elif _web_mode() and p.is_file():
+                    ui.download.file(p, p.name, "text/csv")
+                elif p.is_file():
                     await _native_save(p.read_bytes(), "high_altitude_aerosol_power.csv", [("CSV file", "*.csv")])
                 else:
                     ui.notify("数据文件不存在，请先计算", type="warning")
-            ui.button("↓ 功率/SNR", on_click=_dl_hial_csv).props("dense flat").classes("text-sm font-mono text-green-700")
+            ui.button("↓ 功率/SNR", on_click=_dl_hial_csv, color="rgb(112, 71, 197)").props(
+                "dense unelevated"
+            ).style("color: white;").classes("text-sm font-mono")
 
         # ── 刷新回调注册 ──────────────────────────────────────────────────
         def _redraw_hial() -> None:
@@ -1470,14 +1583,10 @@ def layered_tab(callbacks: list | None = None) -> None:
                 ("总消光", "fig14_LayeredAlpha.csv"),
             ]:
                 async def _dl_csv(_name=export_name) -> None:
-                    data = _build_csv_bytes(_name, _DATA_DIR())
-                    if data is not None:
-                        await _native_save(data, _name, [("CSV file", "*.csv")])
-                    else:
-                        ui.notify("数据文件不存在，请先重算", type="warning")
-                ui.button(f"↓ {label}", on_click=_dl_csv).props(
-                    "dense flat"
-                ).classes("text-sm font-mono text-green-700")
+                    await _download_curve(_name)
+                ui.button(f"↓ {label}", on_click=_dl_csv, color="rgb(112, 71, 197)").props(
+                    "dense unelevated"
+                ).style("color: white;").classes("text-sm font-mono")
 
         with ui.row().classes("items-center gap-3 flex-wrap pt-1"):
             ui.label("图像下载：").classes("text-sm text-gray-500 font-medium")
@@ -1487,21 +1596,17 @@ def layered_tab(callbacks: list | None = None) -> None:
                 ("消光", "fig14_layered_atmosphere_alpha_profile"),
             ]:
                 async def _dl_png(_slug=slug) -> None:
-                    p = _FIGURES() / f"{_slug}.png"
-                    if p.exists():
-                        await _native_save(p.read_bytes(), f"{_slug}.png", [("PNG image", "*.png")])
-                    else:
-                        ui.notify("图像文件不存在，请先重算", type="warning")
+                    await _download_image(_slug, "png")
                 async def _dl_svg(_slug=slug) -> None:
-                    p = _FIGURES() / f"{_slug}.svg"
-                    if p.exists():
-                        await _native_save(p.read_bytes(), f"{_slug}.svg", [("SVG image", "*.svg")])
-                    else:
-                        ui.notify("图像文件不存在，请先重算", type="warning")
+                    await _download_image(_slug, "svg")
                 with ui.row().classes("gap-1 items-center"):
                     ui.label(label).classes("text-sm text-gray-500")
-                    ui.button("PNG", on_click=_dl_png).props("dense flat").classes("text-sm text-blue-600")
-                    ui.button("SVG", on_click=_dl_svg).props("dense flat").classes("text-sm text-blue-600")
+                    ui.button("PNG", on_click=_dl_png, color="rgb(112, 71, 197)").props(
+                        "dense unelevated"
+                    ).style("color: white;").classes("text-sm")
+                    ui.button("SVG", on_click=_dl_svg, color="rgb(112, 71, 197)").props(
+                        "dense unelevated"
+                    ).style("color: white;").classes("text-sm")
 
 
 # ---------------------------------------------------------------------------
@@ -1511,6 +1616,11 @@ def layered_tab(callbacks: list | None = None) -> None:
 # Global mutable state: all editable parameters collected from ui.number/ui.input
 # widgets. Keyed as (section, key, field) or (section, key, mode_name, field).
 _inputs: dict[tuple, "ui.number"] = {}
+
+
+def _page_inputs():
+    client = _current_client_or_none() if _web_mode() else None
+    return client.storage.setdefault("inputs", {}) if client is not None else _inputs
 _input_impact_labels: dict[tuple, object] = {}
 
 _SCENE_LABELS = {
@@ -1559,9 +1669,11 @@ _FIELD_LABELS = {
 
 
 def _trigger_plan_refresh() -> None:
-    if _identity_refresh_current:
+    client = _current_client_or_none() if _web_mode() else None
+    refresh = client.storage.get("refresh_identity") if client is not None else next(iter(_identity_refresh_current), None)
+    if refresh:
         try:
-            _identity_refresh_current[0]()
+            refresh()
         except Exception:
             pass
 
@@ -1662,7 +1774,7 @@ def _num(label: str, value: float, state_key: tuple, *,
                 "text-sm font-mono flex-1"
             ).props("dense outlined hide-bottom-space")
         impact_label = ui.label("").classes("text-[11px] text-gray-400 pl-28 hidden")
-    _inputs[state_key] = inp
+    _page_inputs()[state_key] = inp
     _input_impact_labels[state_key] = impact_label
     inp.on_value_change(lambda _e: _trigger_plan_refresh())
 
@@ -1676,7 +1788,7 @@ def _switch(label: str, value: bool, state_key: tuple) -> None:
         )
         inp = ui.switch(value=bool(value)).props("dense")
     impact_label = ui.label("").classes("text-[11px] text-gray-400 pl-28 hidden")
-    _inputs[state_key] = inp
+    _page_inputs()[state_key] = inp
     _input_impact_labels[state_key] = impact_label
     inp.on_value_change(lambda _e: _trigger_plan_refresh())
 
@@ -1693,25 +1805,15 @@ def _choice(label: str, value: str, state_key: tuple, options: dict[str, str]) -
                 "text-sm flex-1"
             ).props("dense outlined options-dense")
         impact_label = ui.label("").classes("text-[11px] text-gray-400 pl-28 hidden")
-    _inputs[state_key] = inp
+    _page_inputs()[state_key] = inp
     _input_impact_labels[state_key] = impact_label
     def _on_change(_e) -> None:
         if state_key == ("profile", "mode") and str(inp.value) == "ideal_layered":
-            range_max_inp = _inputs.get(("cli", "range_max_m"))
+            range_max_inp = _page_inputs().get(("cli", "range_max_m"))
             if range_max_inp is not None and range_max_inp.value is not None and float(range_max_inp.value) <= 2000.0:
                 range_max_inp.value = 40000.0
         _trigger_plan_refresh()
     inp.on_value_change(_on_change)
-
-
-def _build_instrument_editor(g: dict) -> None:
-    inst = g.get("instrument_parameters", {})
-    _num("激光波长 λ (nm)", g.get("wavelength_nm", 1550.0), ("cli", "wavelength_nm"))
-    _num("脉冲功率 P (W)", inst.get("laser_peak_power_W", 50.0), ("cli", "laser_peak_power_W"))
-    _num("脉宽 τ (ns)", inst.get("pulse_width_s", 1e-6), ("cli", "pulse_width_s"), scale=1e9)
-    _num("半径 r (m)", inst.get("receiver_radius_m", 0.05), ("cli", "receiver_radius_m"), fmt="%.4f")
-    _num("光学效率 η (%)", inst.get("optical_efficiency", 0.8), ("cli", "optical_efficiency"), fmt="%.4f", scale=100.0)
-    # 接收端噪声仍由后台模型提供默认值，但不再作为前端输入项暴露。
 
 
 def _build_global_editor(g: dict) -> None:
@@ -1795,7 +1897,7 @@ def _collect_overrides() -> dict:
     profile: dict[str, object] = {}
     high_altitude_aerosol: dict[str, float] = {}
 
-    for key, inp in _inputs.items():
+    for key, inp in _page_inputs().items():
         val = inp.value
         if val is None:
             continue
@@ -1844,30 +1946,12 @@ def _collect_overrides() -> dict:
         elif key[0] == "high_altitude_aerosol":
             _, field = key
             high_altitude_aerosol[field] = float(val)
-    # system_constant from instrument params
-    p0   = _inputs.get(("cli", "laser_peak_power_W"))
-    tau  = _inputs.get(("cli", "pulse_width_s"))
-    r    = _inputs.get(("cli", "receiver_radius_m"))
-    eta  = _inputs.get(("cli", "optical_efficiency"))
-    import math
-    if p0 and tau and r and eta and all(
-        w.value is not None for w in (p0, tau, r, eta)
-    ):
-        c = 3e8
-        area = math.pi * float(r.value) ** 2
-        C = float(p0.value) * c * (float(tau.value) * 1e-9) * 0.5 * area * (float(eta.value) * 1e-2)
-        cli["system-constant"] = C
-
-    instrument: dict[str, float] = {}
-    for field in ("laser_peak_power_W", "pulse_width_s", "receiver_radius_m", "optical_efficiency"):
-        inp = _inputs.get(("cli", field))
-        if inp is not None and inp.value is not None:
-            value = float(inp.value)
-            if field == "pulse_width_s":
-                value *= 1e-9
-            elif field == "optical_efficiency":
-                value *= 1e-2
-            instrument[field] = value
+    instrument = dict(_FIXED_INSTRUMENT)
+    cli['wavelength-nm'] = _FIXED_WAVELENGTH_NM
+    cli['system-constant'] = (instrument['laser_peak_power_W'] * 3e8
+                              * instrument['pulse_width_s'] * .5
+                              * math.pi * instrument['receiver_radius_m'] ** 2
+                              * instrument['optical_efficiency'])
     if noise:
         instrument["receiver_noise"] = noise
 
@@ -1939,7 +2023,7 @@ def _classify_identity_match(current: dict, index: dict) -> tuple[str, dict | No
 def _plan_headline_class(plan_type: str) -> str:
     return {
         "full_hit": "text-xs text-green-600 font-medium",
-        "output_only": "text-xs text-blue-600 font-medium",
+        "output_only": "text-xs text-purple-700 font-medium",
         "partial_recompute": "text-xs text-amber-600 font-medium",
         "full_recompute": "text-xs text-red-600 font-medium",
     }.get(plan_type, "text-xs text-gray-500")
@@ -1972,7 +2056,7 @@ def _evaluate_execution_plan(precision: str) -> tuple[dict[str, object], dict | 
 
 def _refresh_field_impact_hints(summary: dict | None = None) -> None:
     current_summary = summary if isinstance(summary, dict) else load_summary()
-    for key, inp in _inputs.items():
+    for key, inp in _page_inputs().items():
         label = _input_impact_labels.get(key)
         if label is None:
             continue
@@ -2076,7 +2160,7 @@ def _reference_value_for_key(summary: dict, key: tuple):
 def _summarize_changes(summary: dict, *, limit: int = 8) -> tuple[list[str], int]:
     lines: list[str] = []
     total = 0
-    for key, inp in _inputs.items():
+    for key, inp in _page_inputs().items():
         if inp.value is None:
             continue
         ref = _reference_value_for_key(summary, key)
@@ -2185,7 +2269,12 @@ def _detect_changes() -> tuple[bool, bool]:
     g = summary.get("global", {})
     inst = g.get("instrument_parameters", {})
 
-    for key, inp in _inputs.items():
+    if not _close(g.get('wavelength_nm', 0), _FIXED_WAVELENGTH_NM):
+        physics_changed = True
+    if any(not _close(inst.get(key, 0), value) for key, value in _FIXED_INSTRUMENT.items()):
+        instrument_changed = True
+
+    for key, inp in _page_inputs().items():
         if inp.value is None:
             continue
         val = inp.value
@@ -2442,7 +2531,7 @@ async def _do_recompute(status_label: ui.label, log_buf: list,
             if _id_status == "full" and _id_record:
                 _id_run_id = _id_record.get("run_id")
                 try:
-                    load_run(_id_run_id)
+                    load_run(_id_run_id, client=client)
                     for cb in chart_refresh_callbacks:
                         try:
                             cb()
@@ -2673,7 +2762,7 @@ async def _do_recompute(status_label: ui.label, log_buf: list,
             try:
                 run_id = save_run_to_history(overrides, precision=precision)
                 _diag_event("history_saved", timeline=_RECOMPUTE_TIMELINE, payload={"run_id": run_id})
-                load_run(run_id)
+                load_run(run_id, client=client)
                 cache_runtime.clear_pending_run()
                 _diag_event("active_run_switched", timeline=_RECOMPUTE_TIMELINE, payload={"run_id": run_id})
             except Exception as e:
@@ -2704,7 +2793,7 @@ async def _do_recompute(status_label: ui.label, log_buf: list,
             )
 
             # 以下都是 UI 更新，client 断开会失败但不影响业务
-            if _history_refresh_ref:
+            if _history_refresh_ref and not _web_mode():
                 _safe_ui(client, _history_refresh_ref[0], run_id)
 
             _safe_call(status_label.set_text, "完成 ✓")
@@ -2729,11 +2818,11 @@ async def _do_recompute(status_label: ui.label, log_buf: list,
         _safe_call(recompute_btn.enable)
 
 
-# Hardcoded physics defaults — mirror lidar_1d_simulation.py constants exactly.
+# UI defaults; fixed instrument values follow the bundled default result.
 # _reset_to_defaults reads ONLY from here, never from the mutable summary dict.
 _DEFAULTS: dict = {
     # Instrument / CLI
-    "laser_peak_power_W":   50.0,
+    "laser_peak_power_W":   _FIXED_INSTRUMENT['laser_peak_power_W'],
     "pulse_width_s":        1.0e-6,
     "receiver_radius_m":    0.05,
     "optical_efficiency":   0.8,
@@ -2801,7 +2890,7 @@ def _reset_to_defaults(refresh_callbacks: list | None = None) -> None:
         # Fallback: restore parameters to hardcoded values (old behavior)
         if OVERRIDES.exists():
             OVERRIDES.unlink()
-        for key, inp in _inputs.items():
+        for key, inp in _page_inputs().items():
             if key[0] == "fog":
                 _, scenario, field = key
                 val = _DEFAULTS["fog"].get(scenario, {}).get(field)
@@ -2843,6 +2932,7 @@ def _reset_to_defaults(refresh_callbacks: list | None = None) -> None:
     # 2. Switch active view to default result set
     cache_runtime.set_active_view(_DEFAULT_RESULT_ID)
     _refresh_active_paths(_DEFAULT_RESULT_ID)
+    _set_page_result(_DEFAULT_RESULT_ID, _current_client_or_none())
 
     # 3. Restore parameter panel from default result's params.json
     summary = load_summary()
@@ -2861,7 +2951,7 @@ def _reset_to_defaults(refresh_callbacks: list | None = None) -> None:
         OVERRIDES.unlink()
 
     # 5. Update history selector to show "默认"
-    if _history_refresh_ref:
+    if _history_refresh_ref and not _web_mode():
         _history_refresh_ref[0](_DEFAULT_RESULT_ID)
 
     _trigger_plan_refresh()
@@ -2878,7 +2968,7 @@ def _populate_inputs_from_summary(summary: dict) -> None:
     """Overwrite all input widgets with values from the given summary dict."""
     g    = summary.get("global", {})
     inst = g.get("instrument_parameters", {})
-    for key, inp in _inputs.items():
+    for key, inp in _page_inputs().items():
         if key[0] == "fog":
             _, scenario, field = key
             spec = summary.get("fog", {}).get(scenario, {}).get("spec", {})
@@ -2961,15 +3051,14 @@ def build_left_panel(summary: dict, chart_refresh_callbacks: list, wind=None) ->
         # 这样即使 client 在计算过程中断开过，重新连接后也能看到正确状态。
         if _recompute_running:
             status_text = "重算中…"
-            status_class = "text-xs text-blue-600"
+            status_class = "text-xs text-purple-700"
         else:
             status_text = _recompute_status_text
             status_class = _recompute_status_class
 
         # 原有控件只创建一次；二级入口仅改变显隐，不改变参数注册和回调。
-        with ui.expansion("系统仿真参数", icon="settings", value=True).classes("w-full"):
-            ui.label("修改后点击「重算」生效").classes("text-xs text-amber-600 italic mb-1")
-            _build_instrument_editor(g)
+        with ui.expansion("系统仿真参数", icon="settings", value=True).classes("w-full font-bold"):
+            ui.label("光子率与测风参数修改后点击「计算测风」生效").classes("text-xs text-amber-600 italic mb-1")
             if wind is not None:
                 wind.build_inputs(embedded=True)
         secondary = ui.select(
@@ -2984,7 +3073,7 @@ def build_left_panel(summary: dict, chart_refresh_callbacks: list, wind=None) ->
 
         # ── 历史记录选择器 ─────────────────────────────────────────────────
         hist_opts = _history_options()
-        active_id = cache_runtime.get_active_view_id()
+        active_id = _page_run_id()
 
         with secondary_section("历史记录", "history"):
             hist_select = ui.select(
@@ -3045,6 +3134,8 @@ def build_left_panel(summary: dict, chart_refresh_callbacks: list, wind=None) ->
 
             _history_refresh_ref.clear()
             _history_refresh_ref.append(_refresh_history_select)
+            if _web_mode():
+                chart_refresh_callbacks.append(lambda: _refresh_history_select(_page_run_id()))
 
             def _save_history_name() -> None:
                 run_id = hist_select.value
@@ -3138,7 +3229,7 @@ def build_left_panel(summary: dict, chart_refresh_callbacks: list, wind=None) ->
                     sc   = cat_data.get(key, {})
                     spec = sc.get("spec", {})
                     with ui.card().classes(
-                        "w-full mb-2 p-2 bg-gray-50 shadow-none border border-gray-200"
+                        "w-full mb-2 p-2 bg-purple-50 shadow-none border border-purple-100"
                     ):
                         with ui.row().classes("items-center gap-2 mb-1"):
                             dot_color = PAL.get(key, "#888")
@@ -3198,7 +3289,7 @@ def build_left_panel(summary: dict, chart_refresh_callbacks: list, wind=None) ->
                 label="计算精度",
             ).props("dense outlined").classes("w-full text-xs")
 
-            with ui.column().classes("w-full gap-1 px-2 py-2 rounded bg-gray-50 border border-gray-100").style("overflow:hidden; min-width:0"):
+            with ui.column().classes("w-full gap-1 px-2 py-2 rounded bg-purple-50 border border-purple-100").style("overflow:hidden; min-width:0"):
                 plan_headline_label = ui.label("…").classes("text-xs text-gray-500").style("overflow:hidden; white-space:nowrap; text-overflow:ellipsis; min-width:0")
                 plan_summary_column = ui.column().classes("w-full gap-0").style("overflow:hidden; min-width:0")
 
@@ -3233,25 +3324,26 @@ def build_left_panel(summary: dict, chart_refresh_callbacks: list, wind=None) ->
             # 精度档变化时刷新(修复原 bug:fast→high 不再误报"参数匹配")
             precision_select.on_value_change(lambda _e: _refresh_identity_status())
             # 替换为最近一次的刷新函数(供 _on_recompute_click 及其它入口调用)
-            _identity_refresh_current[:] = [_refresh_identity_status]
+            if _web_mode():
+                ui.context.client.storage["refresh_identity"] = _refresh_identity_status
+            else:
+                _identity_refresh_current[:] = [_refresh_identity_status]
 
             with ui.row().classes("gap-2 flex-wrap"):
-                reset_btn = ui.button("恢复默认", icon="restart_alt").props(
-                    "dense flat"
-                ).classes("text-xs")
-                recompute_btn = ui.button("写入并重算", icon="play_arrow",
-                                          color="primary").props("dense").classes("text-xs")
+                recompute_btn = ui.button(
+                    "写入并重算", icon="play_arrow", color="rgb(112, 71, 197)"
+                ).props("dense unelevated").style("color: white;")
                 if _recompute_running:
                     recompute_btn.disable()
-                log_btn = ui.button("查看日志", icon="terminal").props(
-                    "dense flat"
-                ).classes("text-xs")
+                log_btn = ui.button(
+                    "查看日志", icon="terminal", color="rgb(112, 71, 197)"
+                ).props("dense unelevated").style("color: white;")
 
             log_buf = _log_buf  # module-level, persists across page rebuilds
 
             with ui.dialog().props("maximized") as log_dialog:
                 with ui.card().classes("w-full flex flex-col p-0").style("height:100vh"):
-                    with ui.row().classes("items-center gap-2 px-4 py-2 bg-gray-100 shrink-0"):
+                    with ui.row().classes("items-center gap-2 px-4 py-2 bg-purple-50 shrink-0"):
                         ui.label("计算日志").classes("font-semibold text-sm flex-1")
                         copy_log_btn = ui.button("复制", icon="content_copy").props("dense flat size=sm")
                         ui.button(icon="close", on_click=lambda: (_save_ui_state(log_dialog_open=False), log_dialog.close())).props("dense flat")
@@ -3277,62 +3369,53 @@ def build_left_panel(summary: dict, chart_refresh_callbacks: list, wind=None) ->
 
             log_btn.on_click(_open_log)
 
-            reset_btn.on_click(lambda: _reset_to_defaults(chart_refresh_callbacks))
-
             # Pre-recompute confirmation dialog
             with ui.dialog() as confirm_dialog, ui.card().classes("p-6 gap-4"):
                 ui.label("重算前确认").classes("text-base font-bold")
                 confirm_summary = ui.column().classes(
-                    "w-full gap-1 rounded border border-gray-200 bg-gray-50 p-3"
+                    "w-full gap-1 rounded border border-purple-100 bg-purple-50 p-3"
                 )
                 ui.label("重算会刷新当前图表和 CSV，并在成功后自动写入历史记录。").classes(
                     "text-sm text-gray-600"
                 )
                 with ui.row().classes("gap-3 mt-2 justify-end w-full"):
-                    async def _save_then_recompute(_e=None,
-                                                   _sl=status_label, _lb=log_buf,
-                                                   _btn=recompute_btn, _cbs=chart_refresh_callbacks,
-                                                   _psel=precision_select):
-                        confirm_dialog.close()
-                        import zipfile as _zf
-                        _buf = io.BytesIO()
-                        with _zf.ZipFile(_buf, "w", _zf.ZIP_DEFLATED) as _z:
-                            for _name in _EXPORT_CURVES:
-                                _csv = _build_csv_bytes(_name, _DATA_DIR())
-                                if _csv is not None:
-                                    _z.writestr(f"data/{_name}", _csv)
-                            _figs = _FIGURES()
-                            if _figs.exists():
-                                for _p in sorted(_figs.glob("*.png")):
-                                    _z.write(_p, f"figures/{_p.name}")
-                                for _p in sorted(_figs.glob("*.svg")):
-                                    _z.write(_p, f"figures/{_p.name}")
-                        _buf.seek(0)
-                        _ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                        await _native_save(_buf.getvalue(), f"lidar_results_{_ts}.zip",
-                                           [("ZIP archive", "*.zip")])
-                        # 用 background_tasks 让 _do_recompute 脱离当前 client 生命周期；
-                        # 即使用户切换窗口、关闭浏览器、WebSocket 心跳超时，任务也不会被取消。
-                        # 把当前 client 传入，让最终的 ui.notify/ui.navigate.reload 能进入 slot 上下文。
-                        _cli = _current_client_or_none()
-                        background_tasks.create(
-                            _do_recompute(_sl, _lb, _btn, _cbs, _psel.value, log_ta, log_dialog, client=_cli),
-                            name="lidar_recompute",
-                        )
+                    def _schedule_recompute() -> None:
+                        client = _current_client_or_none()
+                        precision = precision_select.value
 
-                    async def _just_recompute(_e=None,
-                                              _sl=status_label, _lb=log_buf,
-                                              _btn=recompute_btn, _cbs=chart_refresh_callbacks,
-                                              _psel=precision_select):
-                        confirm_dialog.close()
-                        _cli = _current_client_or_none()
-                        background_tasks.create(
-                            _do_recompute(_sl, _lb, _btn, _cbs, _psel.value, log_ta, log_dialog, client=_cli),
-                            name="lidar_recompute",
-                        )
+                        async def _run() -> None:
+                            args = (status_label, log_buf, recompute_btn, chart_refresh_callbacks,
+                                    precision, log_ta, log_dialog)
+                            if _web_mode() and client is not None:
+                                with client:
+                                    await _do_recompute(*args, client=client)
+                            else:
+                                await _do_recompute(*args, client=client)
 
-                    ui.button("保存并重算", icon="download", color="primary").on_click(_save_then_recompute)
-                    ui.button("直接重算", icon="play_arrow", color="warning").on_click(_just_recompute)
+                        background_tasks.create(_run(), name="lidar_recompute")
+
+                    async def _save_then_recompute(_e=None):
+                        confirm_dialog.close()
+                        if _web_mode():
+                            if not await _download_results_zip():
+                                return
+                        else:
+                            buf = io.BytesIO()
+                            _write_results_zip(buf, {"data": _DATA_DIR(), "figures": _FIGURES()})
+                            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                            await _native_save(buf.getvalue(), f"lidar_results_{ts}.zip", [("ZIP archive", "*.zip")])
+                        _schedule_recompute()
+
+                    def _just_recompute(_e=None):
+                        confirm_dialog.close()
+                        _schedule_recompute()
+
+                    ui.button("保存并重算", icon="download", color="rgb(112, 71, 197)").props(
+                        "unelevated"
+                    ).style("color: white;").on_click(_save_then_recompute)
+                    ui.button("直接重算", icon="play_arrow", color="rgb(112, 71, 197)").props(
+                        "unelevated"
+                    ).style("color: white;").on_click(_just_recompute)
                     ui.button("取消", icon="close").on_click(lambda: confirm_dialog.close())
 
             async def _on_recompute_click(_e=None):
@@ -3385,7 +3468,7 @@ def _apply_params_json(params: dict, summary: dict) -> None:
     saved_instrument = params.get("instrument", {})
     noise_params = saved_instrument.get("receiver_noise", params.get("noise", {})) if isinstance(saved_instrument, dict) else params.get("noise", {})
 
-    for key, inp in _inputs.items():
+    for key, inp in _page_inputs().items():
         if key[0] == "fog":
             _, scenario, field = key
             val = fog.get(scenario, {}).get(field)
@@ -3515,6 +3598,8 @@ def _recover_orphan_run() -> None:
 def index() -> None:
     # 启动时尝试恢复上次因 client 断开而未归档的孤儿运行
     _recover_orphan_run()
+    client = ui.context.client
+    _set_page_result(cache_runtime.get_active_view_id(), client)
     # 确保高空工作流的文献对齐种子基准存在（内部有存在性检查，重复调用开销极小）
     ensure_hial_seed()
 
@@ -3531,7 +3616,9 @@ def index() -> None:
         },
     )
 
-    ui.query("body").style("margin:0;padding:0;overflow:hidden")
+    ui.query("body").style("margin:0;padding:0;overflow:hidden;background:#faf8fc;color:rgb(58, 41, 85)")
+    if _web_mode():
+        ui.add_css(".nicegui-content { padding: 0; gap: 0; }")
 
     # ── 布局修正 CSS ──────────────────────────────────────────────────────
     # 根因：ui.scroll_area 的内容容器 .q-scrollarea__content 默认宽度是 max-content
@@ -3539,6 +3626,24 @@ def index() -> None:
     # plotly 固定像素宽会把右面板内容容器撑成 max-content，导致窗口缩小时图表不回缩。
     # 强制内容容器占满面板宽度后，内部 w-full 元素随面板等比放缩，两个问题同时解决。
     ui.add_css("""
+        :root {
+            --q-primary: #7042bd;
+            --q-secondary: #9270c6;
+            --q-accent: #a34fa8;
+        }
+        body { background: #faf8fc; color: rgb(58, 41, 85); }
+        .text-green-600 { color: rgb(114, 123, 97) !important; }
+        .q-header { background: #ffffff !important; color: rgb(58, 41, 85) !important; }
+        .q-header .q-icon, .q-header .q-btn, .q-header .q-btn .q-icon { color: rgb(58, 41, 85) !important; }
+        .q-card { border-color: #e7e0ef !important; }
+        .text-gray-700, .text-gray-800, .text-gray-900 { color: rgb(58, 41, 85) !important; }
+        .q-field--outlined .q-field__control:before { border-color: #ddd4e8; }
+        .q-field--outlined.q-field--focused .q-field__control:after { border-color: #7042bd; }
+        .q-checkbox__inner--truthy, .q-radio__inner--truthy,
+        .q-toggle__inner--truthy { color: #7042bd; }
+        .bg-purple-700 { background-color: rgb(112, 71, 197) !important; color: #ffffff !important; }
+        .text-purple-700 { color: rgb(112, 71, 197) !important; }
+        .bg-purple-700.text-white, .bg-purple-700.text-white .q-icon { color: #ffffff !important; }
         .lidar-left-panel .q-scrollarea__content,
         .lidar-right-panel .q-scrollarea__content { width: 100%; max-width: 100%; }
         /* select/input 的 native 元素 min-width:auto 会被长值撑开，归零并省略号 */
@@ -3551,16 +3656,16 @@ def index() -> None:
 
     # ── header ────────────────────────────────────────────────────────────
     with ui.header().classes(
-        "bg-slate-800 text-white items-center px-5 py-2 shadow-lg"
+        "bg-white text-purple-900 items-center px-5 py-2 shadow-sm"
     ).style("min-height:48px"):
         ui.icon("radar", size="1.6rem")
-        ui.label("大气激光雷达散射特性仿真  ·  结果展示").classes(
+        ui.label("量子增强三维风场探测系统建模仿真软件").classes(
             "text-base font-bold ml-2 tracking-wide"
         )
         ui.space()
         g = summary.get("global", {})
         ui.label(f"λ = {g.get('wavelength_nm','')} nm").classes(
-            "text-xs text-slate-300 font-mono"
+            "text-xs text-purple-900 font-mono"
         )
         ui.separator().props("vertical").classes("mx-3 opacity-30")
         sp = _SUMMARY()
@@ -3569,7 +3674,7 @@ def index() -> None:
                 sp.stat().st_mtime
             ).strftime("%Y-%m-%d  %H:%M")
             ui.icon("schedule", size="xs", color="green-4")
-            ui.label(f"上次计算：{ts}").classes("text-xs text-slate-300 ml-1")
+            ui.label(f"上次计算：{ts}").classes("text-xs text-purple-900 ml-1")
         else:
             ui.icon("warning", size="xs", color="yellow-5")
             ui.label("尚未计算").classes("text-xs text-yellow-300 ml-1")
@@ -3577,8 +3682,10 @@ def index() -> None:
     # ── chart refresh callbacks (registered after right panel is built) ───
     chart_refresh_callbacks: list = []
     from wind_ui import WindPanel
-    wind = WindPanel(ROOT, lambda: (_DATA_DIR(), _SUMMARY(), cache_runtime.get_active_view_id()),
-                     _log_buf, _ui_state.setdefault('wind', {}))
+    wind_state = client.storage.setdefault("wind", {}) if _web_mode() else _ui_state.setdefault("wind", {})
+    wind = WindPanel(ROOT, lambda: (_DATA_DIR(), _SUMMARY(), _page_run_id()),
+                     _log_buf, wind_state, instrument=_FIXED_INSTRUMENT,
+                     data_root=DATA_ROOT if _web_mode() else None)
     chart_refresh_callbacks.append(wind.refresh)
 
     # ── body: left + right（可水平拖拽分隔） ──────────────────────────────
@@ -3592,8 +3699,8 @@ def index() -> None:
         # left panel
         with body_splitter.before:
             with ui.scroll_area().style(
-                "height:calc(100vh - 48px); background:#fff;"
-                "border-right:1px solid #e2e8f0;"
+                "height:calc(100vh - 48px); background:#ffffff;"
+                "border-right:1px solid #e7e0ef;"
             ).classes("px-3 py-3 lidar-left-panel"):
                 build_left_panel(summary, chart_refresh_callbacks, wind)
                 _diag_event("left_panel_built", timeline=_STARTUP_TIMELINE)
@@ -3601,7 +3708,7 @@ def index() -> None:
                 # startup path is identical to the history-switch path.  Without
                 # this, inputs are populated from summary.json only, which can
                 # differ from params.json (e.g. instrument keys stored differently).
-                _aid = cache_runtime.get_active_view_id()
+                _aid = _page_run_id()
                 if _aid:
                     _pf = cache_runtime.get_run_paths(_aid)["params"]
                     if _pf.exists():
@@ -3620,10 +3727,11 @@ def index() -> None:
 
         # right panel — build charts and register refresh callbacks
         with body_splitter.after:
-            with ui.scroll_area().classes("px-5 py-4 lidar-right-panel").style(
-                "height:calc(100vh - 48px); background:#f1f5f9;"
+            with ui.column().classes("w-full gap-0 flex-nowrap").style(
+                "height:calc(100vh - 48px); background:#faf8fc;"
             ):
-                _build_right_panel_with_refresh(summary, chart_refresh_callbacks, wind)
+                with ui.scroll_area().classes("w-full min-h-0 flex-1 px-5 py-4 lidar-right-panel"):
+                    _build_right_panel_with_refresh(summary, chart_refresh_callbacks, wind)
                 _diag_event("right_panel_built", timeline=_STARTUP_TIMELINE)
                 _diag_event("ui_ready", timeline=_STARTUP_TIMELINE)
                 _diag_update_gui_summary(
@@ -3638,9 +3746,9 @@ def index() -> None:
 def _build_right_panel_with_refresh(summary: dict, callbacks: list, wind=None) -> None:
     """Build right panel and register per-tab chart refresh callbacks."""
 
-    # 测风是当前软件的唯一输出主体，右侧固定展示测风四幅图。
+    # 测风是当前软件的唯一输出主体，右侧固定展示测风三幅图。
     if wind is not None:
-        wind.build_results()
+        wind.build_results(show_export=not _web_mode())
     else:
         ui.label('尚无测风结果')
     return
@@ -3730,7 +3838,7 @@ def _build_right_panel_with_refresh(summary: dict, callbacks: list, wind=None) -
             layered_tab(callbacks)
 
         with result_panel(t_snr):
-            with ui.card().classes("w-full p-4 shadow-none border"):
+            with ui.card().classes("w-full p-4 shadow-none border bg-white"):
                 ui.label("全场景信噪比 SNR").classes("font-semibold text-sm text-gray-700 mb-2")
                 snr_plotly = ui.plotly(fig_all_snr()).classes("w-full").style("min-height:420px; overflow:hidden")
 
@@ -3768,27 +3876,25 @@ def _build_right_panel_with_refresh(summary: dict, callbacks: list, wind=None) -
                     ("中雨", "fig11b_ModerateRain_SNR.csv"),
                     ("大雨", "fig11c_HeavyRain_SNR.csv"),
                 ]:
-                    curve = _EXPORT_CURVES.get(export_name)
-                    if curve and (_DATA_DIR() / curve[0]).exists():
-                        async def _dl_snr(_name=export_name) -> None:
-                            data = _build_csv_bytes(_name, _DATA_DIR())
-                            if data is not None:
-                                await _native_save(data, _name, [("CSV file", "*.csv")])
-                        ui.button(f"↓ {label}", on_click=_dl_snr).props("dense flat").classes("text-sm font-mono text-green-700")
+                    async def _dl_snr(_name=export_name) -> None:
+                        await _download_curve(_name)
+                    ui.button(f"↓ {label}", on_click=_dl_snr, color="rgb(112, 71, 197)").props(
+                        "dense unelevated"
+                    ).style("color: white;").classes("text-sm font-mono")
 
             callbacks.append(redraw_snr)
 
         with result_panel(t_all):
             log_state_all = [True]
 
-            with ui.card().classes("w-full p-4 shadow-none border"):
+            with ui.card().classes("w-full p-4 shadow-none border bg-white"):
                 with ui.row().classes("items-center gap-3 mb-2 flex-wrap"):
                     ui.label("全场景回波功率对比").classes("font-semibold text-sm text-gray-700")
                     ui.space()
                     ui.label("Y 轴：对数；X 轴：线性").classes("text-xs text-gray-500")
                 pwr_plotly = ui.plotly(fig_all_power(True)).classes("w-full").style("min-height:420px; overflow:hidden")
 
-            with ui.card().classes("w-full p-4 shadow-none border"):
+            with ui.card().classes("w-full p-4 shadow-none border bg-white"):
                 ui.label("全场景退偏比对比").classes("font-semibold text-sm text-gray-700 mb-2")
                 depol_plotly = ui.plotly(fig_all_depol()).classes("w-full").style("min-height:420px; overflow:hidden")
 
@@ -3847,6 +3953,23 @@ def _startup_self_check() -> list[str]:
         errors.append(f"Mie Python 不存在: {mie_python}")
     elif not os.access(mie_path, os.X_OK):
         errors.append(f"Mie Python 无执行权限: {mie_python}")
+    else:
+        try:
+            dependency_check = subprocess.run(
+                [mie_python, "-c", "import numpy"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if dependency_check.returncode:
+                detail = (dependency_check.stderr or dependency_check.stdout).strip()
+                errors.append(
+                    f"测风 Python 缺少 NumPy 或无法启动 ({mie_python})"
+                    + (f": {detail}" if detail else "")
+                )
+        except Exception as e:
+            errors.append(f"测风 Python 依赖检查失败 ({mie_python}): {e}")
 
     # 2. 检查 Julia 可执行文件
     # Docker Web 部署由独立 IITM 容器提供 Julia；桌面/单机模式仍检查本地 Julia。
@@ -3914,6 +4037,37 @@ def _startup_self_check() -> list[str]:
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _run_ui(*, title: str, window_size: tuple[int, int], reconnect_timeout: float | None = None, root=None) -> None:
+    """启动 UI；Web 容器模式不能传 window_size，因为 NiceGUI 会据此强制 native。"""
+    options = {
+        "title": title,
+        "reload": False,
+        "dark": False,
+    }
+    if _web_mode():
+        options.update({
+            "native": False,
+            "host": os.environ.get("LIDAR_HOST", "0.0.0.0"),
+            "port": int(os.environ.get("LIDAR_PORT", "8000")),
+            "show": False,
+        })
+    else:
+        # Native mode remains available for the existing Windows launcher.
+        options.update({"native": True, "window_size": window_size})
+    if reconnect_timeout is not None:
+        options["reconnect_timeout"] = reconnect_timeout
+    # This development NiceGUI build treats a script with globally registered
+    # pages as script mode and rejects ui.page + ui.run(). Supplying the root
+    # explicitly selects the supported root-function startup path.
+    if root is not None:
+        options["root"] = root
+        # UI elements created while importing this script put NiceGUI into its
+        # temporary script mode. Clear that marker before starting with an
+        # explicit root function; otherwise ui.run rejects registered pages.
+        core.script_mode = False
+        core.script_client = None
+    ui.run(**options)
+
 if __name__ in {"__main__", "__mp_main__"}:
     _diag_event(
         "app_startup_begin",
@@ -3940,35 +4094,26 @@ if __name__ in {"__main__", "__mp_main__"}:
             pass
         _diag_update_gui_summary({"startup_error_log": str(log_file), "errors": check_errors}, status="error")
 
-        # 使用 NiceGUI 显示错误（避免 input() 在无终端时阻塞）
-        @ui.page("/")
-        def show_error():
-            ui.query("body").style("margin:0;padding:20px;background:#f5f5f5")
+        # 使用已有页面注册机制显示错误，避免脚本全局已注册页面时重复声明。
+        async def show_error() -> None:
+            ui.query("body").style("margin:0;padding:20px;background:#f3eff8")
             with ui.card().classes("w-full max-w-4xl mx-auto"):
                 ui.label("启动自检失败").classes("text-h5 text-red-600 mb-4")
                 ui.label(error_msg).classes("whitespace-pre-line text-sm font-mono")
                 ui.button("退出", on_click=lambda: app.shutdown()).props("color=negative")
 
-        ui.run(
-            title="启动自检失败",
-            native=False,
-            host=os.environ.get("LIDAR_HOST", "0.0.0.0"),
-            port=int(os.environ.get("LIDAR_PORT", "8000")),
-            window_size=(800, 600),
-            reload=False,
-            dark=False,
-        )
+        # 启动自检发生在 index 页面注册之后，直接替换页面回调即可。
+        app.routes.clear()
+        ui.page("/")(show_error)
+
+        _run_ui(title="启动自检失败", window_size=(800, 600), root=show_error)
         sys.exit(1)
 
-    ui.run(
-        title="大气激光雷达散射特性仿真",
-        native=False,
-        host=os.environ.get("LIDAR_HOST", "0.0.0.0"),
-        port=int(os.environ.get("LIDAR_PORT", "8000")),
+    _run_ui(
+        title="量子增强三维风场探测系统建模仿真软件",
         window_size=(1440, 900),
-        reload=False,
-        dark=False,
         # 长任务可能跑 30+ 分钟；窗口失焦时 WebView2 会节流 JS 定时器导致 WebSocket 心跳延迟。
         # 把重连容忍窗口拉长到 1 小时，配合 background_tasks 让计算任务完全独立于 client 生命周期。
         reconnect_timeout=3600,
+        root=index,
     )

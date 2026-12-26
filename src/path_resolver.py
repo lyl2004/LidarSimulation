@@ -39,7 +39,9 @@ def resolve_julia_executable(explicit_cmd: str | None = None) -> str:
         attempted.append(candidate)
         p = Path(candidate)
         if p.is_file():
-            return str(p.resolve())
+            # Preserve symlinks: resolving /opt/venv/bin/python can point to
+            # the system interpreter and discard the virtual environment.
+            return str(p.absolute())
         # 尝试 which 查找（处理 PATH 中的命令）
         found = shutil.which(candidate)
         if found:
@@ -89,7 +91,9 @@ def resolve_mie_python_executable(explicit_cmd: str | None = None) -> str:
         attempted.append(candidate)
         p = Path(candidate)
         if p.is_file():
-            return str(p.resolve())
+            # Keep the selected executable path intact; resolving a symlink
+            # may escape a virtual environment or managed runtime.
+            return str(p.absolute())
         return None
 
     # 优先级顺序

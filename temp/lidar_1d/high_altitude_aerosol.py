@@ -109,9 +109,9 @@ REFERENCE_CALIBRATION = {
 # 分子散射不再使用地面常数；改由 layered_molecular_at_H() 从分层大气模型取 H 处值。
 # ---------------------------------------------------------------------------
 WAVELENGTH_NM           = 1550.0
-LIDAR_P0_W              = 50.0
+LIDAR_P0_W              = 10
 LIDAR_C_M_S             = 3.0e8
-LIDAR_PULSE_WIDTH_S     = 2.0e-7
+LIDAR_PULSE_WIDTH_S     = 1.0e-6
 LIDAR_RECEIVER_RADIUS_M = 0.05
 LIDAR_RECEIVER_AREA_M2  = math.pi * LIDAR_RECEIVER_RADIUS_M ** 2
 LIDAR_OPTICAL_EFFICIENCY = 0.8

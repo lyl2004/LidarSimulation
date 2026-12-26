@@ -1,20 +1,27 @@
-FROM python:3.11-slim-bookworm
+FROM julia:1.12.5-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PATH=/opt/venv/bin:$PATH \
+    LIDAR_MIE_PYTHON=/opt/venv/bin/python \
+    JULIA_DEPOT_PATH=/opt/julia-depot-ui \
     LIDAR_DATA_ROOT=/var/lib/lidar \
     LIDAR_HOST=0.0.0.0 \
     LIDAR_PORT=8000 \
+    LIDAR_WEB_MODE=1 \
     IITM_BASE_URL=http://iitm:2700 \
     NUMBA_CACHE_DIR=/var/cache/lidar/numba \
     MPLCONFIGDIR=/var/cache/lidar/matplotlib
 
-RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libgl1 libglib2.0-0 \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv libgomp1 libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/lidar
 COPY requirements/ui-linux.txt requirements/ui-linux.txt
-RUN python -m pip install --upgrade pip && python -m pip install -r requirements/ui-linux.txt
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/python -m pip install --upgrade pip \
+    && /opt/venv/bin/python -m pip install -r requirements/ui-linux.txt
 COPY app app
 COPY src src
 COPY temp/lidar_1d/data temp/lidar_1d/data
@@ -22,9 +29,16 @@ COPY temp/lidar_1d/default_result temp/lidar_1d/default_result
 COPY temp/lidar_1d/outputs_high_altitude/cache temp/lidar_1d/outputs_high_altitude/cache
 COPY temp/lidar_1d/high_altitude_aerosol.py temp/lidar_1d/high_altitude_aerosol.py
 COPY temp/lidar_1d/make_final_figures.py temp/lidar_1d/make_final_figures.py
+COPY temp/lidar_1d/lidar_1d_simulation.py temp/lidar_1d/lidar_1d_simulation.py
+COPY temp/lidar_1d/julia temp/lidar_1d/julia
+COPY temp/lidar_1d/param_overrides.json temp/lidar_1d/param_overrides.json
 COPY docker/entrypoint-ui.sh docker/healthcheck-ui.py docker/
-RUN useradd --create-home --uid 10001 lidar && mkdir -p /var/lib/lidar /var/cache/lidar /var/log/lidar \
-    && chown -R lidar:lidar /opt/lidar /var/lib/lidar /var/cache/lidar /var/log/lidar
+RUN mkdir -p /opt/julia-depot-ui \
+    && julia --project=/opt/lidar/temp/lidar_1d/julia -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()' \
+    && useradd --create-home --uid 10001 lidar \
+    && mkdir -p /var/lib/lidar /var/cache/lidar /var/log/lidar \
+    && chmod +x /opt/lidar/docker/entrypoint-ui.sh \
+    && chown -R lidar:lidar /opt/lidar /opt/julia-depot-ui /var/lib/lidar /var/cache/lidar /var/log/lidar
 USER lidar
 EXPOSE 8000
 ENTRYPOINT ["/opt/lidar/docker/entrypoint-ui.sh"]

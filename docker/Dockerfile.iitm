@@ -6,6 +6,7 @@ RUN julia --project=/opt/lidar/src/julia -e 'using Pkg; Pkg.instantiate(); Pkg.p
 COPY src/julia src/julia
 COPY docker/entrypoint-iitm.sh docker/
 RUN useradd --create-home --uid 10001 lidar && mkdir -p /var/lib/lidar /opt/julia-depot \
+    && chmod +x /opt/lidar/docker/entrypoint-iitm.sh \
     && chown -R lidar:lidar /opt/lidar /opt/julia-depot /var/lib/lidar
 USER lidar
 EXPOSE 2700

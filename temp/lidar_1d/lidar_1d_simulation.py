@@ -143,7 +143,7 @@ def _diag_event(stage: str, *, status: str = "ok", elapsed_ms: float | None = No
 WAVELENGTH_NM = 1550.0
 ALPHA_MOL = 1.6e-7
 BETA_MOL = 1.9e-8
-LIDAR_P0_W = 50.0
+LIDAR_P0_W = 10
 LIDAR_C_M_S = 3.0e8
 LIDAR_PULSE_WIDTH_S = 1.0e-6
 LIDAR_RECEIVER_RADIUS_M = 0.05

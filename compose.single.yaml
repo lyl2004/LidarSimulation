@@ -1,0 +1,31 @@
+services:
+  lidarsimulation:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.all-in-one
+    image: lidarsimulation:all-in-one
+    environment:
+      LIDAR_DATA_ROOT: /var/lib/lidar
+      LIDAR_HOST: 0.0.0.0
+      LIDAR_PORT: 8000
+      LIDAR_WEB_MODE: "1"
+      LIDAR_MIE_PYTHON: /opt/venv/bin/python
+      IITM_HOST: 127.0.0.1
+      IITM_PORT: 2700
+      IITM_BASE_URL: http://127.0.0.1:2700
+      JULIA_NUM_THREADS: ${JULIA_NUM_THREADS:-auto}
+      NUMBA_NUM_THREADS: ${NUMBA_NUM_THREADS:-2}
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-2}
+    ports:
+      - "${LIDAR_PORT:-8000}:8000"
+    volumes:
+      - lidar-data:/var/lib/lidar
+    healthcheck:
+      test: ["CMD", "/opt/venv/bin/python", "/opt/lidar/docker/healthcheck-all-in-one.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+
+volumes:
+  lidar-data:

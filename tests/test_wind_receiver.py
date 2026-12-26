@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from spad_detector import detect, positive_lag_histogram
 from wind_io import (DEFAULTS, MODES, ECHO_MIN_SNR_DB, echo_snr_precheck,
-                     make_request, mode_defaults, precheck_result, read_source)
+                     make_request, mode_defaults, photon_recommendation,
+                     precheck_result, read_source, receive_photon_plan)
 from wind_receiver import estimate_spectrum, simulate, validate
 from wind_matlab_receiver import attenuate_receive, dynamic_local_rate, matlab_histogram, probability_fft
 
@@ -55,6 +56,62 @@ class DetectorTests(unittest.TestCase):
 
 
 class ReceiverTests(unittest.TestCase):
+    def test_manual_local_rate_reaches_both_chains_and_changes_histogram(self):
+        src = source(2e-11)
+        settings = dict(mode='matlab_compat_corrected', pulses=200, window_ns=1000)
+        suggestion = photon_recommendation(src, settings)
+        low, high = [simulate(src, {**settings, 'local_rate_override_hz': rate})
+                     for rate in (suggestion['lower_rate_hz'], suggestion['upper_rate_hz'])]
+        for result, rate in ((low, suggestion['lower_rate_hz']),
+                             (high, suggestion['upper_rate_hz'])):
+            d = result['diagnostics']
+            self.assertFalse(d['local_rate_auto'])
+            self.assertAlmostEqual(d['local_photon_rate_hz_actual'], rate)
+            self.assertAlmostEqual(d['local_mean_per_bin'], rate * settings.get('dt_ns', .5) * 1e-9)
+            self.assertLessEqual(d['local_control']['peak_load'], d['detector_load_limit'])
+            self.assertEqual(result['summary']['truth_m_s'], 10)
+        self.assertNotEqual(low['histogram']['counts'], high['histogram']['counts'])
+        self.assertNotEqual(low['probability_chain']['p'], high['probability_chain']['p'])
+        self.assertEqual(low['diagnostics']['signal_photon_rate_hz_actual'],
+                         high['diagnostics']['signal_photon_rate_hz_actual'])
+
+    def test_manual_request_identity_and_clear_restore_automatic(self):
+        src = source(2e-11)
+        settings = dict(mode='matlab_compat_corrected', pulses=32)
+        automatic = make_request(src, settings)
+        manual = make_request(src, {**settings, 'local_rate_override_hz': 1e7})
+        self.assertNotEqual(automatic['key'], manual['key'])
+        self.assertNotEqual(manual['key'], make_request(src, {
+            **settings, 'local_rate_override_hz': 2e7})['key'])
+        self.assertEqual(automatic, make_request(src, settings))
+        self.assertTrue(simulate(src, automatic['settings'])['diagnostics']['local_rate_auto'])
+
+    def test_recommendation_spans_match_and_respects_load_after_attenuation(self):
+        for power in (1e-13, 2e-11, 1e-8):
+            with self.subTest(power=power):
+                src = source(power)
+                p = mode_defaults('matlab_compat_corrected')
+                rec = photon_recommendation(src, p)
+                self.assertAlmostEqual(rec['lower_rate_hz'], rec['matched_rate_hz'] * .25)
+                self.assertGreaterEqual(rec['upper_rate_hz'], rec['matched_rate_hz'] * .999)
+                self.assertLessEqual(rec['upper_rate_hz'], rec['matched_rate_hz'] * 4)
+                for rate in (rec['lower_rate_hz'], rec['upper_rate_hz']):
+                    _, _, control, _ = receive_photon_plan(src, {**p, 'local_rate_override_hz': rate})
+                    self.assertLessEqual(control['peak_load'], control['load_limit'])
+                self.assertEqual(rec, photon_recommendation(src, {**p, 'local_rate_override_hz': 1e99}))
+                if power == 1e-8:
+                    self.assertLess(rec['transmission'], 1)
+                    self.assertLess(rec['receive_signal_rate_hz'], rec['source_signal_rate_hz'])
+
+    def test_manual_rate_rejects_invalid_and_overloaded_inputs(self):
+        settings = dict(mode='matlab_compat_corrected', pulses=32)
+        for rate in (0, -1, float('nan'), float('inf')):
+            with self.subTest(rate=rate), self.assertRaises(ValueError):
+                make_request(source(), {**settings, 'local_rate_override_hz': rate})
+        with self.assertRaisesRegex(ValueError, '负荷上限'):
+            simulate(source(), {**settings, 'local_rate_override_hz': 1e15})
+        self.assertIsNone(photon_recommendation(source(0), settings)['lower_rate_hz'])
+
     def test_only_corrected_receiver_mode_is_available(self):
         self.assertNotIn('matlab_compat_raw', MODES)
         with self.assertRaises(ValueError):
@@ -327,6 +384,45 @@ class SourceContractTests(unittest.TestCase):
 
     def read(self):
         return read_source(self.folder, self.summary, 'test-run', 'light_rain', 110)
+
+    def test_power_change_rescales_echo_snr_gate_and_identity_without_rewriting_source(self):
+        instrument = dict(laser_peak_power_W=200, pulse_width_s=2e-6,
+                          receiver_radius_m=.05, optical_efficiency=.8)
+        noise = dict(model='direct_detection_photoelectron', background_power_W=1e-12,
+                     quantum_efficiency=.6, average_pulses=1000, gate_time_s=2e-6)
+        self.summary.write_text(json.dumps({'global': dict(wavelength_nm=1550,
+            instrument_parameters=instrument, noise_model=noise)}), encoding='utf-8')
+
+        def physical_snr(power, gate):
+            energy = 6.62607015e-34 * 3e8 / 1550e-9
+            signal_e = power * .6 * gate / energy
+            background_e = 1e-12 * .6 * gate / energy
+            return 20 * math.log10(signal_e / math.sqrt((signal_e + background_e) / 1000))
+
+        path = self.folder / 'rain_power.csv'
+        path.write_text('range_m,light_rain_power_signal_raw,light_rain_snr_db\n'
+                        f'100,1e-10,{physical_snr(1e-10, 2e-6)}\n'
+                        f'200,2e-11,{physical_snr(2e-11, 2e-6)}\n', encoding='utf-8')
+        before_csv, before_summary = path.read_bytes(), self.summary.read_bytes()
+        target = {**instrument, 'laser_peak_power_W': 1, 'pulse_width_s': 1e-6}
+        scaled = read_source(self.folder, self.summary, 'test-run', 'light_rain', 110, instrument=target)
+        self.assertAlmostEqual(scaled['signal_power_w'], 1e-10 / 400)
+        self.assertEqual(scaled['curve_power_w'], [1e-10 / 400, 2e-11 / 400])
+        self.assertEqual(scaled['pulse_width_s'], 1e-6)
+        self.assertAlmostEqual(scaled['curve_snr_db'][0], physical_snr(1e-10 / 400, 1e-6))
+        self.assertAlmostEqual(scaled['curve_snr_db'][1], physical_snr(2e-11 / 400, 1e-6))
+        self.assertEqual(scaled['source_instrument_parameters']['laser_peak_power_W'], 200)
+        other = read_source(self.folder, self.summary, 'test-run', 'light_rain', 110,
+                            instrument={**target, 'laser_peak_power_W': 2})
+        self.assertNotEqual(make_request(scaled, {})['key'], make_request(other, {})['key'])
+        self.assertNotEqual(make_request(scaled, {})['key'], make_request(self.read(), {})['key'])
+        self.assertEqual(path.read_bytes(), before_csv)
+        self.assertEqual(self.summary.read_bytes(), before_summary)
+
+    def test_power_scaling_refuses_missing_instrument_metadata(self):
+        with self.assertRaisesRegex(ValueError, '仪器元数据'):
+            read_source(self.folder, self.summary, 'test-run', 'light_rain', 110,
+                        instrument={'laser_peak_power_W': 1})
 
     def test_raw_power_mapping_and_digest_invalidation(self):
         s = self.read()

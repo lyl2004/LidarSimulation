@@ -25,6 +25,8 @@ services:
       LIDAR_DATA_ROOT: /var/lib/lidar
       LIDAR_HOST: 0.0.0.0
       LIDAR_PORT: 8000
+      LIDAR_WEB_MODE: "1"
+      LIDAR_MIE_PYTHON: /opt/venv/bin/python
       IITM_BASE_URL: http://iitm:2700
       NUMBA_NUM_THREADS: ${NUMBA_NUM_THREADS:-2}
       OMP_NUM_THREADS: ${OMP_NUM_THREADS:-2}
@@ -35,7 +37,7 @@ services:
       iitm:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "/opt/lidar/docker/healthcheck-ui.py"]
+      test: ["CMD", "/opt/venv/bin/python", "/opt/lidar/docker/healthcheck-ui.py"]
       interval: 15s
       timeout: 5s
       retries: 5

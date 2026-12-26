@@ -1,5 +1,8 @@
 """Wind UI: stdlib plus NiceGUI; numerical work stays in a hidden subprocess."""
 import asyncio
+import csv
+from functools import partial
+import io
 import json
 import os
 import re
@@ -10,18 +13,21 @@ from nicegui import ui
 
 from path_resolver import resolve_mie_python_executable
 from wind_io import (SCENES, echo_snr_precheck, make_request,
-                     mode_defaults, precheck_result, read_source)
+                     mode_defaults, photon_recommendation, precheck_result,
+                     read_source, receive_photon_plan)
 
 RECEIVER_MODE = 'matlab_compat_corrected'
 EDITABLE_INSTRUMENT_KEYS = (
-    'velocity_m_s', 'dt_ns',
+    'dt_ns',
     'dead_ns',
 )
 
 
 class WindPanel:
-    def __init__(self, root, source_paths, log, state):
+    def __init__(self, root, source_paths, log, state, *, instrument=None, data_root=None):
         self.root, self.source_paths, self.log, self.state = root, source_paths, log, state
+        self.data_root = data_root
+        self.instrument = dict(instrument) if instrument is not None else None
         self.inputs = {}
         self.process = None
         self.running = False
@@ -32,20 +38,51 @@ class WindPanel:
         self.client.on_delete(self.cancel)
 
     def build_inputs(self, embedded: bool = False):
+        ui.add_css('''
+            .wind-input-font .q-field__native,
+            .wind-input-font .q-field__input {
+                font-family: Roboto, -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif;
+                font-size: 14px;
+                font-weight: 400;
+            }
+            .wind-input-font input::placeholder {
+                font-family: inherit;
+                font-size: inherit;
+                font-weight: inherit;
+            }
+        ''')
         def render():
-            self.scene = ui.select(SCENES, value=self.state.get('scene', 'maritime_haze'), label='大气类型 Atmosphere').props('dense outlined options-dense').classes('w-full text-sm')
-            self.distance = self._number('测量距离 R (m)', self.state.get('distance', 1000), min=0)
+            self.scene = ui.select(SCENES, value=self.state.get('scene', 'maritime_haze'), label='大气类型 Atmosphere').props('dense outlined options-dense').classes('w-full text-sm wind-input-font')
+            self.distance = self._number(
+                '测量距离 R (m)', self.state.get('distance', 1000), min=0,
+                tooltip='雷达至大气采样位置的距离，单位为米；采用最近距离门的回波。')
+            self.signal_photons = self._number(
+                '信号光子率 (cps)', None,
+                tooltip='所选距离处、接收光衰前的平均回波光子率；1 cps 表示每秒 1 个光子，此值只读。',
+            ).props('readonly')
+            self.inputs['local_rate_override_hz'] = self._number(
+                '本振光子率 (cps)', self.state.get('settings', {}).get('local_rate_override_hz'), min=0,
+                tooltip='与回波混合产生拍频的本振光平均光子率，单位为光子/秒；留空时自动匹配。',
+            ).classes(add='wind-input-font', remove='font-mono').props('clearable placeholder="留空自动匹配"')
+            with ui.column().classes('w-full gap-0'):
+                self.local_hint = ui.label('').classes('text-xs text-gray-500 w-full').style('overflow-wrap:anywhere')
+                self.match_hint = ui.label('').classes('text-xs text-gray-500 w-full').style('overflow-wrap:anywhere')
+                self.receive_hint = ui.label('').classes('text-xs text-gray-500 w-full').style('overflow-wrap:anywhere')
             labels = {
-                'velocity_m_s': '径向速度 v (m/s)',
                 'dt_ns': 'bin宽度 (ps)',
                 'dead_ns': '死时间 τd (ns)',
+            }
+            tooltips = {
+                'dt_ns': '光子事件采样及时间差直方图的分箱宽度；数值越小，时间分箱越细。1 ps = 10⁻¹² 秒。',
+                'dead_ns': '探测器触发后的不可响应时长，单位为纳秒（ns）；此期间无法记录新的触发。',
             }
             values = {**mode_defaults(RECEIVER_MODE), **self.state.get('settings', {})}
             for key in EDITABLE_INSTRUMENT_KEYS:
                 display_value = values[key] * 1000.0 if key == 'dt_ns' and values[key] is not None else values[key]
-                self.inputs[key] = self._number(labels[key], display_value)
+                self.inputs[key] = self._number(labels[key], display_value, tooltip=tooltips[key])
             for control in [self.scene, self.distance, *self.inputs.values()]:
                 control.on_value_change(self.changed)
+            self.refresh_photon_inputs()
         if embedded:
             render()
         else:
@@ -53,66 +90,80 @@ class WindPanel:
                 render()
 
     @staticmethod
-    def _number(label, value, **kwargs):
+    def _number(label, value, *, tooltip, **kwargs):
         with ui.row().classes('items-center gap-1 w-full flex-nowrap'):
             ui.label(label).classes('text-sm text-gray-500 shrink-0').style('width:112px; overflow-wrap:anywhere')
             fmt = '%.10g'
             inp = ui.number(value=value, format=fmt, **kwargs).props(
-                'dense outlined hide-bottom-space').classes('text-sm font-mono flex-1 min-w-0').tooltip(label)
+                'dense outlined hide-bottom-space').classes('text-sm font-mono flex-1 min-w-0').tooltip(tooltip)
             return inp
 
     def build_controls(self):
         with ui.row().classes('gap-2 flex-wrap'):
-            self.run_button = ui.button('计算测风', on_click=self.run, icon='air').props('dense')
-            self.cancel_button = ui.button('取消测风', on_click=self.cancel).props('dense flat')
-            self.cancel_button.disable()
-            ui.button('恢复测风默认', on_click=self.reset).props('dense flat')
+            self.run_button = ui.button(
+                '计算测风', on_click=self.run, icon='air',
+                color='rgb(112, 71, 197)',
+            ).props('dense unelevated').style('color: white;')
         self.status = ui.label('测风尚未运行').classes('text-xs text-gray-600')
 
     def settings(self):
-        values = {key: control.value for key, control in self.inputs.items()}
+        values = {key: control.value for key, control in self.inputs.items()
+                  if key != 'local_rate_override_hz' or control.value is not None}
         if values.get('dt_ns') is not None:
             values['dt_ns'] = float(values['dt_ns']) / 1000.0
         return {**values,
+                'velocity_m_s': 10.0,
                 'mode': RECEIVER_MODE}
 
     def request(self):
-        data, summary, run_id = self.source_paths()
-        source = read_source(data, summary, run_id, self.scene.value, self.distance.value)
+        source = self.read_current_source()
         settings = self.settings()
         return make_request(source, settings)
 
+    def read_current_source(self):
+        data, summary, run_id = self.source_paths()
+        return read_source(data, summary, run_id, self.scene.value, self.distance.value,
+                           instrument=self.instrument)
+
     def changed(self, _event=None):
         self.state.update(scene=self.scene.value, distance=self.distance.value, settings=self.settings())
-        if hasattr(self, 'summary'):
-            self.refresh()
+        self.refresh()
 
-    def reset(self):
-        for key, value in mode_defaults(RECEIVER_MODE).items():
-            if key in self.inputs:
-                self.inputs[key].value = value * 1000.0 if key == 'dt_ns' else value
-        self.scene.value = 'maritime_haze'
-        self.distance.value = 1000
-        self.changed()
+    def refresh_photon_inputs(self):
+        if not hasattr(self, 'local_hint'):
+            return
+        try:
+            source = self.read_current_source()
+            preview = photon_recommendation(source, self.settings())
+            self.signal_photons.value = preview['source_signal_rate_hz']
+            lower, upper = preview['lower_rate_hz'], preview['upper_rate_hz']
+            if lower is None:
+                self.local_hint.text = '（建议本振区间：当前接收条件下不可用）'
+            else:
+                self.local_hint.text = (
+                    f"（建议本振区间：{self._format_display(lower)}～{self._format_display(upper)} cps）")
+            self.match_hint.text = f"（匹配值：{self._format_photon_rate(preview['matched_rate_hz'])}）"
+            self.receive_hint.text = (
+                f"（接收光衰后信号：{self._format_photon_rate(preview['receive_signal_rate_hz'])}）")
+            self.receive_hint.set_visibility(preview['transmission'] < 1)
+            check = echo_snr_precheck(source)
+            if check['status'] == 'blocked':
+                self.local_hint.text = self.local_hint.text[:-1] + '；回波 SNR 预判未通过）'
+        except (ValueError, TypeError, KeyError, OSError, OverflowError) as exc:
+            self.signal_photons.value = None
+            self.local_hint.text = f'（建议区间暂不可用：{exc}）'
+            self.match_hint.text = '（匹配值：暂不可用）'
+            self.receive_hint.text = '（接收光衰后信号：暂不可用）'
+            self.receive_hint.set_visibility(False)
 
-    def build_results(self):
-        with ui.column().classes('w-full bg-white rounded-lg shadow-sm mt-2 p-5 gap-4'):
-            ui.label('风速 · 双通道光子探测').classes('text-lg font-semibold')
+    def build_results(self, *, show_export=True):
+        with ui.column().classes('w-full bg-white rounded-lg shadow-sm mt-2 p-5 gap-4 border border-purple-100'):
+            ui.label('双通道光子探测').classes('text-lg font-semibold')
             self.summary = ui.label('尚无测风结果：选定来源、距离与参数后，点击左侧“计算测风”。').classes('text-sm text-gray-600')
             self.photon_summary = ui.label('').classes('text-sm text-gray-600')
             self.photon_summary.set_visibility(False)
             with ui.row().classes('w-full items-center gap-3 flex-wrap'):
                 ui.label('滚轮缩放 / 拖动底部滑块查看区间 / 单击图例切换曲线').classes('text-xs text-gray-400 italic')
-            self.power_curve = ui.echart(self._chart_options(
-                '回波功率曲线', '距离 R (m)', '回波功率 P (W)')).classes('w-full').style('height:420px')
-            # Keep distance uniformly spaced on a linear axis.  Power values
-            # span many orders of magnitude, so the power axis remains
-            # logarithmic and uses scientific notation for its labels.
-            sci_formatter = "function (value) { if (value === 0) return '0'; var e = Math.floor(Math.log10(Math.abs(value))); var m = value / Math.pow(10, e); var s = String(e).replace('-', '⁻').replace(/0/g, '⁰').replace(/1/g, '¹').replace(/2/g, '²').replace(/3/g, '³').replace(/4/g, '⁴').replace(/5/g, '⁵').replace(/6/g, '⁶').replace(/7/g, '⁷').replace(/8/g, '⁸').replace(/9/g, '⁹'); return m.toPrecision(3) + ' × 10' + s; }"
-            self.power_curve.options['xAxis'].update(type='value',
-                                                       axisLabel={'formatter': '{value}'})
-            self.power_curve.options['yAxis'].update(type='log', logBase=10,
-                                                       axisLabel={':formatter': sci_formatter})
             self.snr_curve = ui.echart(self._chart_options(
                 '回波SNR曲线', '距离 R (m)', 'SNR (dB)')).classes('w-full').style('height:420px')
             self.histogram = ui.echart(self._chart_options(
@@ -121,10 +172,63 @@ class WindPanel:
                 '相关函数 FFT 频谱', '频率 (MHz)', '单边谱功率', legend=True)).classes('w-full').style('height:420px')
             with ui.expansion('数值摘要', icon='table_chart', value=True).classes('w-full'):
                 self.detail = ui.label('计算完成后显示结果摘要。').classes('text-xs text-gray-600 whitespace-pre-wrap')
-            with ui.row().classes('gap-2 items-center'):
-                ui.label('下载：').classes('text-sm text-gray-400')
-                self.export = ui.button('导出测风结果 JSON', icon='download', on_click=self.download).props('dense flat').classes('text-sm font-mono text-green-700')
+            if show_export:
+                with ui.row().classes('gap-2 items-center'):
+                    ui.label('下载：').classes('text-sm text-gray-400')
+                    self.build_export_button()
+        if not show_export:
+            self.build_csv_export()
         self.refresh()
+
+    def build_export_button(self):
+        self.export = ui.button(
+            '导出测风结果 JSON', icon='download', on_click=self.download,
+            color='rgb(112, 71, 197)',
+        ).props('dense unelevated').style('color: white;')
+
+    def build_csv_export(self):
+        self.csv_exports = {}
+        charts = (
+            ('echo_snr', '回波 SNR 曲线', self.snr_curve, ('距离 (m)', '回波 SNR (dB)')),
+            ('event_time_difference_histogram', '双通道事件时间差直方图', self.histogram,
+             ('事件时间差 (ns)', '事件对数')),
+            ('correlation_fft_spectrum', '相关函数 FFT 频谱', self.spectrum,
+             ('频率 (MHz)', '事件谱功率', '无拍频探测器噪声参考功率')),
+        )
+        with ui.row().classes(
+            'w-full items-center flex-wrap gap-3 rounded-lg border border-purple-100 bg-white px-5 py-3'
+        ):
+            ui.label('测风数据导出').classes('font-semibold')
+            for key, label, chart, columns in charts:
+                button = ui.button(
+                    label, icon='download', on_click=partial(self.download_chart_csv, key, columns),
+                ).props('dense outline')
+                button.disable()
+                self.csv_exports[key] = (button, chart)
+
+    def download_chart_csv(self, key, columns):
+        button, chart = self.csv_exports[key]
+        if not button.enabled or self.result is None:
+            return
+        series = [dict(item['data']) for item in chart.options['series']]
+        coordinates = sorted(set().union(*series))
+        buffer = io.StringIO(newline='')
+        writer = csv.writer(buffer)
+        writer.writerow(columns)
+        for x in coordinates:
+            writer.writerow((x, *(values.get(x) for values in series)))
+        source = self.result['source']
+        run_id = re.sub(r'[^A-Za-z0-9_-]', '_', source.get('run_id') or 'local')
+        name = f"wind_{source['scene']}_{source['actual_range_m']:g}m_{run_id}_{key}.csv"
+        ui.download.content(buffer.getvalue().encode('utf-8-sig'), name, 'text/csv')
+
+    def _refresh_exports(self, ready):
+        if hasattr(self, 'csv_exports'):
+            for button, chart in self.csv_exports.values():
+                has_data = any(series.get('data') for series in chart.options['series'])
+                button.set_enabled(ready and has_data)
+        else:
+            self.export.set_enabled(ready)
 
     @staticmethod
     def _format_display(value, digits=4):
@@ -144,14 +248,21 @@ class WindPanel:
     @staticmethod
     def _chart_options(title, x_label, y_label, *, legend=False):
         options = {
-            'title': {'text': title, 'left': 'center', 'textStyle': {'fontSize': 16, 'fontWeight': 'normal'}},
-            'textStyle': {'fontFamily': 'Arial, sans-serif', 'fontSize': 12, 'color': '#374151'},
-            'color': ['#2563eb', '#6b7280'],
+            'title': {'text': title, 'left': 'center', 'textStyle': {'fontSize': 16, 'fontWeight': 'normal', 'color': '#392b4d'}},
+            'textStyle': {'fontFamily': 'Arial, sans-serif', 'fontSize': 12, 'color': '#655d70'},
+            'color': ['#7042bd', '#8f76ad'],
+            'backgroundColor': '#ffffff',
             # 固定绘图区边距，避免功率轴的科学计数法刻度较宽时，
             # ECharts 因 containLabel 自动挤压绘图区，导致与其他图错位。
             'grid': {'left': 105, 'right': 35, 'top': 85, 'bottom': 85, 'containLabel': False},
-            'xAxis': {'type': 'value', 'name': x_label, 'nameLocation': 'middle', 'nameGap': 30},
-            'yAxis': {'type': 'value', 'name': y_label, 'splitLine': {'lineStyle': {'color': '#e5e7eb'}}},
+            'xAxis': {'type': 'value', 'name': x_label, 'nameLocation': 'middle', 'nameGap': 30,
+                      'axisLabel': {'color': '#71697a'}, 'nameTextStyle': {'color': '#655d70'},
+                      'axisLine': {'lineStyle': {'color': '#d8d0e2'}},
+                      'splitLine': {'lineStyle': {'color': '#eee9f3'}}},
+            'yAxis': {'type': 'value', 'name': y_label,
+                      'axisLabel': {'color': '#71697a'}, 'nameTextStyle': {'color': '#655d70'},
+                      'axisLine': {'lineStyle': {'color': '#d8d0e2'}},
+                      'splitLine': {'lineStyle': {'color': '#e8e2ef'}}},
             'tooltip': {'trigger': 'axis'},
             'dataZoom': [{'type': 'inside'}, {'type': 'slider', 'bottom': 10, 'height': 20}],
             'series': [],
@@ -161,26 +272,24 @@ class WindPanel:
         return options
 
     def refresh(self):
+        self.refresh_photon_inputs()
         if not hasattr(self, 'summary'):
             return
         result = self.result
         if result is None:
             self.photon_summary.set_visibility(False)
-            self.export.disable()
+            self._refresh_exports(False)
             return
         try:
             stale = self.request()['key'] != result['key']
         except (ValueError, TypeError):
             stale = True
         s = result['summary']
-        velocity = f"{self._format_display(s['velocity_m_s'])} m/s" if s['valid'] else '无有效估计'
         snr = f"{self._format_display(s['snr_db'])} dB" if s['snr_db'] is not None else '不可估计'
-        self.summary.text = f"{'【已过期，请重算】 ' if stale else ''}风速：{velocity}　|　测风频谱 SNR：{snr}"
+        self.summary.text = f"{'【已过期，请重算】 ' if stale else ''}测风频谱 SNR：{snr}"
         src, p = result['source'], result['settings']
         scene_label = SCENES[src['scene']]
-        self.power_curve.options['title']['text'] = f'{scene_label}回波功率曲线'
         self.snr_curve.options['title']['text'] = f'{scene_label}回波SNR曲线'
-        error = f"{self._format_display(s['error_m_s'])} m/s" if s['error_m_s'] is not None else '—'
         d = result.get('diagnostics', {})
         lo = d.get('local_photon_rate_hz_actual')
         sig = d.get('signal_photon_rate_hz_actual')
@@ -197,9 +306,10 @@ class WindPanel:
         load_text = (f"峰值负荷 {self._format_display(control['peak_load'])} / 上限 {self._format_display(control['load_limit'])}；"
                      f"调制深度 {control['modulation_depth']:.1%}\n"
                      if control else '')
-        self.detail.text = (f"{self._result_reason(s)}；设定速度 {s['truth_m_s']:g} m/s；误差 {error}\n"
+        self.detail.text = (f"{self._result_reason(s)}\n"
                             f"来源：{src['run_id'] or '当前结果'} / {SCENES[src['scene']]}；取样距离 {src['actual_range_m']:g} m；"
                             f"无噪声功率 {src['signal_power_w']:.4g} W\n{load_text}"
+                            f"本振模式：{'自动匹配' if d.get('local_rate_auto', True) else '手动输入'}\n"
                             f"单脉冲频率尺度 {self._format_display(d.get('frequency_resolution_hz', 0)/1e6)} MHz")
         if blocked:
             check = d['echo_snr_precheck']
@@ -213,12 +323,7 @@ class WindPanel:
             self.detail.text += (f"\n回波 SNR 可测距离上限 {limit:g} m（工程预判）" if limit is not None
                                  else f"\n{check['reason']}")
         curve_x = src.get('curve_range_m', [])
-        curve_power = src.get('curve_power_w', [])
         curve_snr = src.get('curve_snr_db', [])
-        self.power_curve.options.update(series=[{
-            'type': 'line', 'showSymbol': False, 'name': SCENES[src['scene']],
-            'data': [[x, y] for x, y in zip(curve_x, curve_power)]
-        }])
         if curve_snr and any(v is not None for v in curve_snr):
             self.snr_curve.options.update(series=[{
                 'type': 'line', 'showSymbol': False, 'name': SCENES[src['scene']],
@@ -254,10 +359,9 @@ class WindPanel:
             self.histogram.options.update(
                 series=[{'type': 'bar', 'data': list(map(list, zip(result['histogram']['lag_ns'], result['histogram']['counts'])))}])
         self.spectrum.update()
-        self.power_curve.update()
         self.snr_curve.update()
         self.histogram.update()
-        self.export.enable()
+        self._refresh_exports(self.data_root is None or not stale)
 
     @staticmethod
     def _precheck_reason(check):
@@ -283,7 +387,8 @@ class WindPanel:
 
     def download(self):
         if self.result:
-            ui.download(json.dumps(self.result, ensure_ascii=False, indent=2).encode('utf-8'), 'wind_result.json')
+            data = json.dumps(self.result, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8')
+            ui.download.content(data, 'wind_result.json', 'application/json')
 
     def cancel(self, *_args):
         self.cancelled = True
@@ -295,7 +400,6 @@ class WindPanel:
             return
         self.running, self.cancelled = True, False
         self.run_button.disable()
-        self.cancel_button.enable()
         try:
             request = self.request()
             refused = precheck_result(request)
@@ -305,7 +409,8 @@ class WindPanel:
                 self.status.text = refused['summary']['reason']
                 self.refresh()
                 return
-            folder = self.root / 'temp/lidar_1d/wind_results' / request['key']
+            receive_photon_plan(request['source'], request['settings'])
+            folder = (self.data_root or self.root) / 'temp/lidar_1d/wind_results' / request['key']
             folder.mkdir(parents=True, exist_ok=True)
             # Unique request/output files also isolate two browser clients.
             token = uuid.uuid4().hex
@@ -313,8 +418,10 @@ class WindPanel:
             request_path.write_text(json.dumps(request, ensure_ascii=False, allow_nan=False), encoding='utf-8')
             self.status.text = '测风运行中…'
             self.log.append(f"\n[wind] 来源 {request['source']['run_id']}；任务 {request['key']}\n")
+            wind_python = resolve_mie_python_executable()
+            self.log.append(f'[wind] Python: {wind_python}\n')
             self.process = await asyncio.create_subprocess_exec(
-                resolve_mie_python_executable(), '-u', str(self.root / 'src/wind_worker.py'),
+                wind_python, '-u', str(self.root / 'src/wind_worker.py'),
                 '--request', str(request_path), '--output', str(output), cwd=str(self.root),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 env={**os.environ, 'PYTHONIOENCODING': 'utf-8'},
@@ -345,4 +452,3 @@ class WindPanel:
             self.process = None
             self.running = False
             self.run_button.enable()
-            self.cancel_button.disable()

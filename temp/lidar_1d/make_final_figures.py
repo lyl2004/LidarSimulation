@@ -25,11 +25,12 @@ SIM_SCRIPT = HERE / "lidar_1d_simulation.py"
 OVERRIDES_FILE = HERE / "param_overrides.json"
 sys.path.insert(0, str(ROOT / "src"))
 from diagnostics import get_or_create_session, new_component_logger  # noqa: E402
-from path_resolver import resolve_julia_executable, get_root as _get_root  # noqa: E402
+from path_resolver import resolve_julia_executable, get_root as _get_root, get_data_root as _get_data_root  # noqa: E402
 
 ROOT = _get_root()
+DATA_ROOT = _get_data_root()
 SIM_SCRIPT = ROOT / "temp" / "lidar_1d" / "lidar_1d_simulation.py"
-OVERRIDES_FILE = ROOT / "temp" / "lidar_1d" / "param_overrides.json"
+OVERRIDES_FILE = DATA_ROOT / "temp" / "lidar_1d" / "param_overrides.json"
 _DIAG_SESSION = get_or_create_session("simulation_1d")
 _DIAG_LOGGER = new_component_logger(_DIAG_SESSION, "simulation_1d")
 
@@ -122,13 +123,13 @@ PRECISION_PRESETS = {
     ],
 }
 
-SEED_EXPORT_ROOT = ROOT / "temp" / "lidar_1d" / "cache_store"
+SEED_EXPORT_ROOT = DATA_ROOT / "temp" / "lidar_1d" / "cache_store"
 SEED_EXPORT_VISIBLE_ROOT = SEED_EXPORT_ROOT / "seeds"
 SEED_EXPORT_INDEX_ROOT = SEED_EXPORT_ROOT / "index"
 
 
 def default_output_for(preset: str) -> Path:
-    base = ROOT / "temp" / "lidar_1d" / "outputs_high_precision_latest"
+    base = DATA_ROOT / "temp" / "lidar_1d" / "outputs_high_precision_latest"
     if preset == "local":
         return base / "local"
     raise ValueError(f"unsupported preset: {preset}")
@@ -222,7 +223,11 @@ def parse_args() -> argparse.Namespace:
         help="Computation precision preset: fast (~1min), medium (~5min), high (~10-20min).",
     )
     parser.add_argument("--output", default=None, help="Override the preset output directory.")
-    parser.add_argument("--python-cmd", default=sys.executable)
+    parser.add_argument(
+        "--python-cmd",
+        default=os.environ.get("LIDAR_MIE_PYTHON", sys.executable),
+        help="Python executable used for the simulation subprocess.",
+    )
     parser.add_argument("--clean", action="store_true", help="Forward --clean to the underlying simulation script.")
     parser.add_argument("--dry-run", action="store_true", help="Print the resolved command and exit.")
     parser.add_argument("--generate-seeds", action="store_true", help="Generate cached seed snapshots for all precision presets.")
